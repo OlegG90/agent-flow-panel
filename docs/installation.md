@@ -69,21 +69,20 @@ scope as well would put the same name in two scopes, which starts two copies of 
 
 Two things follow from reading a file rather than a stream:
 
-- **It works on finished sessions.** Whatever the newest transcript for the
-  working directory is, the panel will show it — including yesterday's.
+- **It shows the session you call it from**, even when others run in the same
+  directory. To view a finished session, pass its file to the standalone CLI.
 - **Updates are per message, not per token.** A transcript line is written when a
   message completes, so steps appear as they finish.
 - **Harness events show up as dimmed `Orchestration` nodes** — context
   compaction (with before/after token counts), API errors and their retries,
   model fallbacks. Hook summaries are deliberately not shown: they carry no
   outcome and would add a couple of dozen identical nodes per session.
-- **Sub-agents show as one node, not a branch.** Claude Code does not record a
-  sub-agent's own steps, so the panel shows its brief, its report and its run
-  summary (model, duration, tokens, tool count) rather than an expandable tree.
-  This is the one place the other adapters go deeper.
+- **Sub-agents expand under their launch**, read from the transcripts Claude Code
+  keeps for them. If such a file was cleaned up, only the brief and report remain.
+- **The Plan panel is usually empty.** Newer models get no to-do tools by default
+  (`CLAUDE_CODE_ENABLE_TODO_TOOLS=1` restores them), and only `TodoWrite` is read.
 
-`flow_panel` re-resolves the newest transcript, which is what you want after
-`/clear` starts a new session; `flow_open` keeps showing the one already loaded.
+After `/clear`, call `flow_open` again: the open panel stays on the old session.
 
 ## Pi (mariozechner/pi-mono)
 

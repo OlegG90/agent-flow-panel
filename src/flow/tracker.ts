@@ -106,7 +106,8 @@ export abstract class BaseSessionTracker<S extends FlowStoreLike> {
     this.listener = listener
   }
 
-  private ownTree(id: string): FlowTree {
+  /** A session's tree before its children are grafted; the caller may mutate it. */
+  protected ownTree(id: string): FlowTree {
     const store = this.stores.get(id)
     return store ? store.tree() : { sessionID: id, units: [] }
   }

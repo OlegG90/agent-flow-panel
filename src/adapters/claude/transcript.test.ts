@@ -191,8 +191,7 @@ describe("reduceTranscript", () => {
 })
 
 describe("reduceTranscript sub-agents", () => {
-  // Shapes verified by actually running a sub-agent and reading the file back:
-  // the transcript gains the launch and its result, and nothing in between.
+  // Shapes verified by actually running a sub-agent and reading the file back.
   const AGENT_RESULT = {
     status: "completed",
     agentType: "general-purpose",
@@ -262,7 +261,7 @@ describe("reduceTranscript sub-agents", () => {
     })
   })
 
-  it("summarizes the run the transcript does not contain", () => {
+  it("summarizes the run from the result it returned", () => {
     const launch = flat(reduceTranscript(lines).units[0]!.steps).find((n) => n.subtask)!
     assert.equal(launch.children.length, 1)
     assert.equal(launch.children[0]!.label, "claude-opus-5 · 9 tool calls")
@@ -388,5 +387,118 @@ describe("reduceTranscript orchestration", () => {
   it("drops a system record that arrives before any request", () => {
     const tree = reduceTranscript([system("compact_boundary", { compactMetadata: {} })])
     assert.equal(tree.units.length, 0)
+  })
+})
+
+describe("reduceTranscript requests", () => {
+  const user = (uuid: string, content: unknown, extra: Record<string, unknown> = {}): string =>
+    JSON.stringify({ type: "user", uuid, timestamp: T(20), message: { role: "user", content }, ...extra })
+  const human = { origin: { kind: "human" } }
+  const queued = (uuid: string, text: string, kind = "human"): string =>
+    JSON.stringify({
+      type: "attachment",
+      uuid,
+      timestamp: T(21),
+      attachment: { type: "queued_command", commandMode: "prompt", prompt: text, origin: { kind } },
+    })
+  const reply = (id: string, text: string): string => assistant(id, `req-${id}`, T(22), [{ type: "text", text }])
+  const requests = (lines: string[]): string[] => reduceTranscript(lines).units.map((unit) => unit.request.content)
+
+  it("reads a prompt stored as blocks, naming images and dropping reminders", () => {
+    const content = [
+      { type: "text", text: "<system-reminder>context</system-reminder>" },
+      { type: "image", source: {} },
+      { type: "text", text: "What is this?" },
+    ]
+    assert.deepEqual(requests([user("u1", content, human)]), ["[image]\nWhat is this?"])
+  })
+
+  it("shows a slash command the way it was typed", () => {
+    const text =
+      "<command-message>review</command-message>\n<command-name>/review</command-name>\n<command-args>main</command-args>"
+    assert.deepEqual(requests([user("u1", text, human)]), ["/review main"])
+  })
+
+  it("continues the open unit on messages no human wrote", () => {
+    const lines = [
+      user("u1", "go", human),
+      reply("a1", "started"),
+      user("n1", "peer says hi", { isMeta: true, origin: { kind: "peer" } }),
+      user("n2", "<task-notification><summary>x</summary></task-notification>", { origin: { kind: "task-notification" } }),
+      user("n3", "This session is being continued", { isCompactSummary: true }),
+      user("n4", "<local-command-stdout>ok</local-command-stdout>"),
+      user("n5", [{ type: "text", text: "[Request interrupted by user]" }]),
+      reply("a2", "finished"),
+    ]
+    const tree = reduceTranscript(lines)
+    assert.deepEqual(requests(lines), ["go"])
+    assert.equal(tree.units[0]!.steps.at(-1)!.content, "finished")
+  })
+
+  it("opens a unit for a message sent while the agent was working", () => {
+    const lines = [user("u1", "go", human), reply("a1", "working"), queued("q1", "also this"), reply("a2", "both done")]
+    assert.deepEqual(requests(lines), ["go", "also this"])
+    assert.deepEqual(requests([user("u1", "go", human), queued("q1", "note", "peer")]), ["go"])
+  })
+
+  it("does not repeat a queued message that is stored again on delivery", () => {
+    const lines = [user("u1", "go", human), queued("q1", "also this"), user("u2", "also this", human), reply("a1", "ok")]
+    assert.deepEqual(requests(lines), ["go", "also this"])
+  })
+
+  it("keeps two identical prompts apart", () => {
+    const lines = [user("u1", "continue", human), reply("a1", "ok"), user("u2", "continue", human)]
+    assert.equal(requests(lines).length, 2)
+  })
+
+  it("shows work that no human asked for under what triggered it", () => {
+    const lines = [user("n1", "Nightly check", { origin: { kind: "peer" }, isMeta: true }), reply("a1", "all good")]
+    assert.deepEqual(requests(lines), ["Nightly check"])
+  })
+})
+
+describe("reduceTranscript background sub-agents", () => {
+  const launch = [
+    prompt("u1", "review it", T(0)),
+    assistant("a1", "req-1", T(2), [
+      { type: "tool_use", id: "tu-agent", name: "Agent", input: { subagent_type: "Explore", prompt: "Look around." } },
+    ]),
+    JSON.stringify({
+      type: "user",
+      uuid: "r1",
+      timestamp: T(3),
+      toolUseResult: { status: "async_launched", isAsync: true, agentId: "abc123" },
+      message: { role: "user", content: [{ type: "tool_result", tool_use_id: "tu-agent", content: "launched" }] },
+    }),
+  ]
+  const notice = (status: string, extra = ""): string =>
+    `<task-notification>\n<task-id>abc123</task-id>\n<tool-use-id>tu-agent</tool-use-id>\n<status>${status}</status>\n<summary>Agent ended</summary>${extra}\n</task-notification>`
+  const nodeOf = (lines: string[]): StepNode => flat(reduceTranscript(lines).units[0]!.steps).find((n) => n.subtask)!
+
+  it("keeps the launch running until the agent reports", () => {
+    const node = nodeOf(launch)
+    assert.equal(node.state, "running")
+    assert.equal(node.content, "Look around.")
+    assert.equal(node.childSessionID, "abc123")
+    assert.equal(node.endedAt, undefined)
+  })
+
+  it("settles the launch on a notice delivered as a message", () => {
+    const node = nodeOf([...launch, prompt("n1", notice("completed", "\n<result>All fine.</result>"), T(60))])
+    assert.equal(node.state, "completed")
+    assert.equal(node.content, "All fine.")
+    assert.equal(node.endedAt! - node.startedAt!, 58_000)
+  })
+
+  it("settles the launch on a notice queued behind other work", () => {
+    const queued = JSON.stringify({
+      type: "attachment",
+      uuid: "q1",
+      timestamp: T(60),
+      attachment: { type: "queued_command", commandMode: "task-notification", prompt: notice("failed") },
+    })
+    const node = nodeOf([...launch, queued])
+    assert.equal(node.state, "failed")
+    assert.equal(node.content, "Agent ended")
   })
 })

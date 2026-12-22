@@ -16,6 +16,11 @@ export interface TranscriptRecord {
   uuid?: string
   parentUuid?: string | null
   isSidechain?: boolean
+  /** Text the harness wrote for the model, not the user. */
+  isMeta?: boolean
+  isCompactSummary?: boolean
+  /** Who a `user` record comes from. Absent in older transcripts. */
+  origin?: { kind?: string }
   requestId?: string
   timestamp?: string
   message?: {
@@ -25,6 +30,7 @@ export interface TranscriptRecord {
     usage?: Record<string, unknown>
   }
   toolUseResult?: unknown
+  attachment?: { type?: string; prompt?: unknown; origin?: { kind?: string } }
   subtype?: string
   content?: unknown
   error?: unknown
@@ -148,10 +154,9 @@ function tokensFrom(usage: Record<string, unknown>): StepNode["tokens"] {
 }
 
 /**
- * A sub-agent's own steps are NOT written to the transcript — verified by
- * running one: the file gains the launch and its result, nothing between.
- * What the result does carry is a summary of the run, so the launch node shows
- * that instead of an empty branch.
+ * A sub-agent's own steps live in a transcript of their own, which the launch
+ * node names through `childSessionID`. The result of a foreground run also
+ * carries a summary, which stays useful when that file is gone.
  */
 function applyAgentSummary(node: StepNode, result: unknown): void {
   if (result === null || typeof result !== "object") {
@@ -292,6 +297,8 @@ interface Scope {
   unit: UnitOfWork
   turns: Map<string, Turn>
   lastTurn: Turn | undefined
+  /** The request was read from a queued message, so a second copy may follow. */
+  queued?: boolean
 }
 
 export function parseTranscript(lines: readonly string[]): TranscriptRecord[] {
@@ -309,16 +316,73 @@ export function parseTranscript(lines: readonly string[]): TranscriptRecord[] {
   return records
 }
 
+/** The readable text of a message; images are only named, reminders dropped. */
+function messageText(content: unknown): string {
+  const blocks: ContentBlock[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : []
+  return blocks
+    .map((block) => (block.type === "image" ? "[image]" : str(block.text)))
+    .join("\n")
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
+    .trim()
+}
+
+function tagText(text: string, tag: string): string {
+  return text.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`))?.[1]?.trim() ?? ""
+}
+
+/** A slash command is stored as tags; show it the way it was typed. */
+function promptText(content: unknown): string {
+  const text = messageText(content)
+  if (!/^<command-(message|name)>/.test(text)) {
+    return text
+  }
+  return [tagText(text, "command-name"), tagText(text, "command-args")].filter(Boolean).join(" ") || text
+}
+
 /**
- * A human prompt, as opposed to a tool result: Claude Code writes real prompts
- * with a plain-string content and tool results as a `tool_result` array.
+ * Openings of `user` records the harness writes itself. Only needed where
+ * `origin` is absent. A leading `command-name` is a built-in such as /clear,
+ * which the model never sees; a skill leads with `command-message`.
  */
-function isHumanPrompt(record: TranscriptRecord): boolean {
+const HARNESS_TEXT =
+  /^(<(task-notification|local-command-[a-z]+|command-name|bash-[a-z]+|ci-monitor-event|side-sessions-event)>|\[Request interrupted)/
+
+/** What the user asked in this record, or `undefined` when no human wrote it. */
+function humanPromptOf(record: TranscriptRecord): string | undefined {
+  if (record.type === "attachment") {
+    // A message sent while the agent was working is stored only as an attachment.
+    const queued = record.attachment
+    return queued?.type === "queued_command" && queued.origin?.kind === "human"
+      ? promptText(queued.prompt) || undefined
+      : undefined
+  }
+  if (!isMessageRecord(record) || record.isMeta || record.isCompactSummary) {
+    return undefined
+  }
+  const text = promptText(record.message?.content)
+  const isHuman = record.origin?.kind ? record.origin.kind === "human" : !HARNESS_TEXT.test(messageText(record.message?.content))
+  return isHuman && text ? text : undefined
+}
+
+/** A `user` record that is a message, not the result of a tool. */
+function isMessageRecord(record: TranscriptRecord): boolean {
+  const content = record.message?.content
   return (
     record.type === "user" &&
-    typeof record.message?.content === "string" &&
-    record.toolUseResult === undefined
+    record.toolUseResult === undefined &&
+    !(Array.isArray(content) && (content as ContentBlock[]).some((block) => block.type === "tool_result"))
   )
+}
+
+/** The notice that a background task ended, delivered as a message or queued behind other work. */
+function noticeOf(record: TranscriptRecord): string {
+  const text =
+    record.type === "attachment" && record.attachment?.type === "queued_command"
+      ? messageText(record.attachment.prompt)
+      : isMessageRecord(record)
+        ? messageText(record.message?.content)
+        : ""
+  return text.startsWith("<task-notification>") ? text : ""
 }
 
 export function reduceTranscript(lines: readonly string[], sessionID = ""): FlowTree {
@@ -328,6 +392,20 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
 
   let main: Scope | undefined
   let previousAt: number | undefined
+  /** What set the agent to work when no human did, e.g. a scheduled task. */
+  let trigger: TranscriptRecord | undefined
+
+  const openUnit = (id: string, request: string): void => {
+    closeScope(main)
+    const unit: UnitOfWork = {
+      id,
+      request: makeNode(`ur-${id}`, "user-request", "User request", "completed", request),
+      steps: [],
+      plan: [],
+    }
+    units.push(unit)
+    main = { unit, turns: new Map(), lastTurn: undefined }
+  }
 
   const closeScope = (scope: Scope | undefined): void => {
     if (!scope) {
@@ -354,24 +432,26 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
       continue
     }
 
-    if (isHumanPrompt(record)) {
-      closeScope(main)
-      const id = record.uuid ?? `unit-${units.length}`
-      const unit: UnitOfWork = {
-        id,
-        request: makeNode(
-          `ur-${id}`,
-          "user-request",
-          "User request",
-          "completed",
-          record.message?.content as string,
-        ),
-        steps: [],
-        plan: [],
+    const notice = noticeOf(record)
+    if (notice) {
+      settleBackgroundAgent(notice, at)
+    }
+
+    const prompt = humanPromptOf(record)
+    if (prompt !== undefined) {
+      // A queued message can be stored again as a record once it is delivered.
+      const isRepeat = main?.unit.request.content === prompt && (record.type === "attachment" || main.queued)
+      if (!isRepeat) {
+        openUnit(record.uuid ?? `unit-${units.length}`, prompt)
+        main!.queued = record.type === "attachment"
       }
-      units.push(unit)
-      main = { unit, turns: new Map(), lastTurn: undefined }
       continue
+    }
+    if (isMessageRecord(record)) {
+      trigger = record
+    } else if (record.type === "assistant" && !main) {
+      // Work nobody asked for still has to be shown somewhere.
+      openUnit(trigger?.uuid ?? "unit-0", promptText(trigger?.message?.content) || "(unknown request)")
     }
 
     applyToScope(main, record, at, startedBefore)
@@ -379,6 +459,16 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
   closeScope(main)
 
   return { sessionID, units }
+
+  function settleBackgroundAgent(notice: string, at: number | undefined): void {
+    const node = toolNodes.get(tagText(notice, "tool-use-id"))
+    if (!node?.subtask) {
+      return
+    }
+    node.state = tagText(notice, "status") === "completed" ? "completed" : "failed"
+    node.endedAt = at
+    node.content = (tagText(notice, "result") || tagText(notice, "summary")).slice(0, MAX_RESULT_CHARS)
+  }
 
   function applyToScope(
     scope: Scope | undefined,
@@ -398,6 +488,14 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
         }
         const node = toolNodes.get(block.tool_use_id)
         if (!node) {
+          continue
+        }
+        const launch = node.subtask ? (record.toolUseResult as { agentId?: string; status?: string } | undefined) : undefined
+        if (typeof launch?.agentId === "string") {
+          node.childSessionID = launch.agentId
+        }
+        if (launch?.status === "async_launched") {
+          // Only the launch is over; a task notification reports the end of the run.
           continue
         }
         node.endedAt = at

@@ -211,5 +211,5 @@ the config actually resolves to a file before looking anywhere else.
 not; repeat the command step for your agent. On Pi and omp there is no separate step, so
 missing commands there mean the extension is not loading at all.
 
-**Sub-agents show as one node on Claude Code.** That is expected — Claude Code does not
-record a sub-agent's own steps. OpenCode and Pi expand them.
+**A sub-agent does not expand on Claude Code.** Its steps are read from a transcript of its
+own; if Claude Code has cleaned that file up, only the brief and the report are left.

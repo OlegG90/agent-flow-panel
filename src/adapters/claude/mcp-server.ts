@@ -10,6 +10,16 @@ function textResult(text: string): { content: Array<{ type: "text"; text: string
   return { content: [{ type: "text", text }] }
 }
 
+interface ToolCall {
+  _meta?: Record<string, unknown>
+}
+
+/** Claude Code names the tool call it is making; other MCP clients do not. */
+function toolUseIDOf(call: ToolCall): string | undefined {
+  const id = call._meta?.["claudecode/toolUseId"]
+  return typeof id === "string" ? id : undefined
+}
+
 /**
  * Claude Code has no plugin event API, so the panel is driven from the
  * session transcript and exposed as an MCP server: the three tools match the
@@ -32,10 +42,8 @@ export function createFlowMcpServer(options: DiscoveryOptions = {}): {
 
   const server = new McpServer({ name: "flow-panel", version: VERSION })
 
-  const open = async (reset: boolean): Promise<string> => {
-    if (reset) {
-      source.refresh()
-    }
+  const open = async (call: ToolCall): Promise<string> => {
+    await source.refresh(toolUseIDOf(call))
     await panel.start()
     const url = panel.url()
     try {
@@ -53,7 +61,7 @@ export function createFlowMcpServer(options: DiscoveryOptions = {}): {
       description:
         "Open the Agent Flow panel for the current Claude Code session, keeping the current view. Shows Claude Code only — other agents have their own panel.",
     },
-    async () => textResult(`Opened ${await open(false)}`),
+    async (call) => textResult(`Opened ${await open(call)}`),
   )
 
   server.registerTool(
@@ -61,9 +69,9 @@ export function createFlowMcpServer(options: DiscoveryOptions = {}): {
     {
       title: "Flow Panel (Claude Code, reset)",
       description:
-        "Open the Agent Flow panel for the newest Claude Code session transcript. Shows Claude Code only — other agents have their own panel.",
+        "Open the Agent Flow panel for the current Claude Code session, re-reading its transcript. Shows Claude Code only — other agents have their own panel.",
     },
-    async () => textResult(`Opened ${await open(true)}`),
+    async (call) => textResult(`Opened ${await open(call)}`),
   )
 
   server.registerTool(
@@ -72,7 +80,8 @@ export function createFlowMcpServer(options: DiscoveryOptions = {}): {
       title: "Flow Tree (Claude Code)",
       description: "Show the Agent Flow step tree for the current Claude Code session as text.",
     },
-    async () => {
+    async (call) => {
+      await source.refresh(toolUseIDOf(call))
       const tree = source.tree()
       return textResult(
         tree.units.length > 0 ? renderTree(tree) : "No flow data recorded for this session.",
@@ -89,7 +98,9 @@ export function createFlowMcpServer(options: DiscoveryOptions = {}): {
   }
 }
 
-export async function runStdioServer(options: DiscoveryOptions = {}): Promise<void> {
+export async function runStdioServer(
+  options: DiscoveryOptions = { sessionID: process.env["CLAUDE_CODE_SESSION_ID"] || undefined },
+): Promise<void> {
   const { server, close } = createFlowMcpServer(options)
   const shutdown = (): void => {
     void close().finally(() => process.exit(0))

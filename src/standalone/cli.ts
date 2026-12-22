@@ -2,7 +2,7 @@
 import { readFileSync, writeFileSync } from "node:fs"
 import { basename, resolve } from "node:path"
 import type { FlowTree } from "../flow/types.ts"
-import { reduceTranscript } from "../adapters/claude/transcript.ts"
+import { readTree } from "../adapters/claude/session-source.ts"
 import { reducePiSession } from "../adapters/pi/session-file.ts"
 import { createPanelServer } from "../server/panel-server.ts"
 import { openInBrowser } from "../server/open-browser.ts"
@@ -91,7 +91,7 @@ function readFileLines(path: string): string[] {
 function buildTree(lines: string[], file: string, agent: AgentKind): { tree: FlowTree; source: string } {
   const sessionID = basename(file).replace(/\.jsonl$/i, "")
   if (agent === "claude") {
-    return { tree: reduceTranscript(lines, sessionID), source: "Claude Code (static)" }
+    return { tree: readTree({ path: resolve(file), sessionID, modifiedAt: 0 }), source: "Claude Code (static)" }
   }
   return { tree: reducePiSession(lines, sessionID), source: "Pi (static)" }
 }
