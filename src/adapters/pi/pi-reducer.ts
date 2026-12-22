@@ -22,14 +22,9 @@ function isTaskPayload(text: string): boolean {
 
 // Oh-my-pi delegation tools — treated as subtask launches (analog of OpenCode `task`)
 // Generic `task` is what the omp harness emits for delegates; map it too.
-const SUBTASK_TOOLS: Record<string, true> = {
-  oh_my_pi_delegate_task: true,
-  oh_my_pi_subagent: true,
-  task: true,
-}
+export const SUBTASK_TOOLS: ReadonlySet<string> = new Set(["oh_my_pi_delegate_task", "oh_my_pi_subagent", "task"])
 
 interface TurnState {
-  id: string
   modelCall: StepNode
   modelReply: StepNode
   text: string
@@ -48,10 +43,32 @@ function visibleReasoning(turn: TurnState): string {
 interface UnitState {
   id: string
   request: StepNode
-  steps: StepNode[]
   plan: PlanItem[]
   turns: TurnState[]
-  closed: boolean
+  /** Set when the unit closes; a resumed run that says nothing keeps the earlier one. */
+  answer: StepNode | undefined
+}
+
+/**
+ * A finished turn with no text, reasoning or tools is oh-my-pi bookkeeping
+ * (worktree setup, queue poll). It is kept, but as a distinct dimmed node that
+ * explains itself. Derived on read, so content that arrives late needs no undo.
+ */
+function turnNode(turn: TurnState, index: number): StepNode {
+  const isEmpty =
+    turn.modelReply.children.length === 0 &&
+    visibleText(turn).trim().length === 0 &&
+    visibleReasoning(turn).trim().length === 0
+  if (turn.modelCall.state === "running" || !isEmpty) {
+    return structuredClone(turn.modelCall)
+  }
+  return {
+    ...turn.modelCall,
+    type: "orchestration",
+    label: `Harness · turn ${index}`,
+    content: "harness tick — no model output, no tools (worktree/queue housekeeping)",
+    children: [],
+  }
 }
 
 export class PiFlowStore {
@@ -59,7 +76,6 @@ export class PiFlowStore {
   private readonly units: UnitState[] = []
   private openUnit: UnitState | null = null
   private readonly toolNodes = new Map<string, StepNode>()
-  private pendingRequest = ""
   private readonly now: () => number
 
   /**
@@ -77,64 +93,72 @@ export class PiFlowStore {
       units: this.units.map((unit) => ({
         id: unit.id,
         request: structuredClone(unit.request),
-        steps: structuredClone(unit.steps),
+        // A reopened unit is still being answered, so its earlier answer waits.
+        steps: [
+          ...unit.turns.map(turnNode),
+          ...(unit.answer && unit !== this.openUnit ? [structuredClone(unit.answer)] : []),
+        ],
         plan: unit.plan.map((item) => ({ ...item })),
       })),
     }
   }
 
   // Called from before_agent_start — user prompt becomes Unit
-  startUnit(id: string, prompt: string): void {
+  startUnit(id: string, prompt: string): UnitState {
     this.closeOpenUnit()
     const unit: UnitState = {
       id,
       request: makeNode(`ur-${id}`, "user-request", "User request", "completed", prompt),
-      steps: [],
       plan: [],
       turns: [],
-      closed: false,
+      answer: undefined,
     }
     this.units.push(unit)
     this.openUnit = unit
     this.toolNodes.clear()
-    this.pendingRequest = ""
+    return unit
   }
 
-  private ensureOpenUnit(id: string): UnitState {
-    if (!this.openUnit) {
-      this.startUnit(id, this.pendingRequest || "(unknown request)")
-      this.pendingRequest = ""
+  /**
+   * A turn without a preceding `before_agent_start` continues the last request:
+   * the host resumed after a retry, a compaction, or queued or background work.
+   */
+  private ensureOpenUnit(): UnitState {
+    if (this.openUnit) return this.openUnit
+    const last = this.units.at(-1)
+    if (!last) {
+      return this.startUnit(`unit-${this.sessionID}`, "(unknown request)")
     }
-    return this.openUnit as UnitState
+    this.openUnit = last
+    return last
   }
 
-  setPendingRequest(text: string): void {
-    if (!this.openUnit) {
-      this.pendingRequest = text
-    }
+  /** The turn that text and tools belong to. */
+  private currentTurn(): TurnState {
+    return this.ensureOpenUnit().turns.at(-1) ?? this.startTurn()
   }
 
-  startTurn(turnId: string): void {
-    const unit = this.ensureOpenUnit(turnId)
-    if (unit.turns.find((t) => t.id === turnId)) return
-    const modelCall = makeNode(`mc-${turnId}`, "model-call", "Model call", "running")
-    const modelReply = makeNode(`mr-${turnId}`, "model-reply", "Model reply", "running")
+  /**
+   * Only `turn_start`/`turn_end` carry a turn index, and it restarts at 0 on every
+   * continuation, so turns are numbered here and events belong to the newest one.
+   */
+  startTurn(): TurnState {
+    const unit = this.ensureOpenUnit()
+    this.finishTurn()
+    const index = unit.turns.length
+    const modelCall = makeNode(`mc-${unit.id}-${index}`, "model-call", "Model call", "running")
+    const modelReply = makeNode(`mr-${unit.id}-${index}`, "model-reply", "Model reply", "running")
     modelCall.children.push(modelReply)
     modelCall.startedAt = this.now()
     modelReply.startedAt = modelCall.startedAt
-    unit.steps.push(modelCall)
-    unit.turns.push({ id: turnId, modelCall, modelReply, text: "", reasoning: "" })
+    const turn: TurnState = { modelCall, modelReply, text: "", reasoning: "" }
+    unit.turns.push(turn)
+    return turn
   }
 
-  appendAssistantText(turnId: string, delta: string, reasoningDelta?: string): void {
-    const unit = this.openUnit
-    if (!unit) return
-    let turn = unit.turns.find((t) => t.id === turnId)
-    if (!turn) {
-      this.startTurn(turnId)
-      turn = unit.turns.find((t) => t.id === turnId)
-      if (!turn) return
-    }
+  appendAssistantText(delta: string, reasoningDelta?: string): void {
+    if (!this.openUnit) return
+    const turn = this.currentTurn()
     // Filter on the accumulated text, not on the individual delta: streaming
     // splits the payload JSON across deltas, so no single delta is decisive.
     if (delta) {
@@ -147,45 +171,21 @@ export class PiFlowStore {
     }
   }
 
-  finishTurn(turnId: string): void {
-    const unit = this.openUnit
-    if (!unit) return
-    const turn = unit.turns.find((t) => t.id === turnId)
-    if (!turn) return
+  finishTurn(): void {
+    const turn = this.openUnit?.turns.at(-1)
+    if (turn?.modelCall.state !== "running") return
     turn.modelCall.state = "completed"
     turn.modelReply.state = "completed"
     turn.modelCall.endedAt = this.now()
     turn.modelReply.endedAt = turn.modelCall.endedAt
-    // Empty turn (no text/reasoning/tools) is oh-my-pi bookkeeping
-    // (worktree setup, queue poll). Keep it but as distinct "orchestration"
-    // type — user requested not to hide even empty steps.
-    // Variant A: give it a readable label + content so the dimmed node
-    // explains itself instead of looking like a bug.
-    const hasContent =
-      visibleText(turn).trim().length > 0 || visibleReasoning(turn).trim().length > 0
-    const hasTools = turn.modelReply.children.length > 0
-    if (!hasContent && !hasTools) {
-      turn.modelCall.type = "orchestration"
-      turn.modelCall.label = `Harness · turn ${turnId}`
-      turn.modelCall.content =
-        "harness tick — no model output, no tools (worktree/queue housekeeping)"
-      turn.modelCall.children = []
-      // Drop the now-irrelevant empty reply from the turn's hierarchy;
-      // keep modelReply object for state but not in tree.
-    }
   }
 
   // Pi: tool_call event — before execution, can mutate input. We create ToolCall node.
-  onToolCall(toolCallId: string, toolName: string, turnId: string, input?: Record<string, unknown>): StepNode {
+  onToolCall(toolCallId: string, toolName: string, input?: Record<string, unknown>): StepNode {
     let node = this.toolNodes.get(toolCallId)
     if (node) return node
-    const unit = this.ensureOpenUnit(turnId)
-    let turn = unit.turns.find((t) => t.id === turnId)
-    if (!turn) {
-      this.startTurn(turnId)
-      turn = unit.turns.find((t) => t.id === turnId)!
-    }
-    const isSubtask = SUBTASK_TOOLS[toolName] === true
+    const turn = this.currentTurn()
+    const isSubtask = SUBTASK_TOOLS.has(toolName)
     let label = isSubtask ? `Sub-agent: ${toolName}` : `Tool: ${toolName}`
     let content = ""
     if (isSubtask && input) {
@@ -209,7 +209,7 @@ export class PiFlowStore {
     const node = this.toolNodes.get(toolCallId)
     if (!node) {
       // No prior tool_call — create synthetic node (e.g. if we missed turn_start)
-      this.onToolCall(toolCallId, toolName, toolCallId)
+      this.onToolCall(toolCallId, toolName)
       return this.onToolResult(toolCallId, toolName, result, isError)
     }
     node.endedAt = this.now()
@@ -255,15 +255,11 @@ export class PiFlowStore {
 
   closeOpenUnit(): void {
     const unit = this.openUnit
-    if (!unit || unit.closed) return
-    unit.closed = true
+    if (!unit) return
+    this.finishTurn()
     const last = unit.turns.at(-1)
     if (last) {
-      this.finishTurn(last.id)
-      const answer = makeAnswer(unit.id, visibleText(last))
-      if (answer) {
-        unit.steps.push(answer)
-      }
+      unit.answer = makeAnswer(unit.id, visibleText(last)) ?? unit.answer
     }
     this.openUnit = null
   }

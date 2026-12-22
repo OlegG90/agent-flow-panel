@@ -171,19 +171,19 @@ describe("sub-agent display — tracker grafting (end-to-end)", () => {
     const tracker = new PiSessionTracker()
     // parent launches sub-agent
     tracker.dispatchBySession("parent", (s) => s.startUnit("u-parent", "delegate work"))
-    tracker.dispatchBySession("parent", (s) => s.startTurn("0"))
+    tracker.dispatchBySession("parent", (s) => s.startTurn())
     tracker.dispatchBySession("parent", (s) =>
-      s.onToolCall("c0", "oh_my_pi_delegate_task", "0", { task: "explore codebase", agent: "explore" }),
+      s.onToolCall("c0", "oh_my_pi_delegate_task", { task: "explore codebase", agent: "explore" }),
     )
     tracker.dispatchBySession("parent", (s) => s.onToolResult("c0", "oh_my_pi_delegate_task", "done", false))
-    tracker.dispatchBySession("parent", (s) => s.finishTurn("0"))
+    tracker.dispatchBySession("parent", (s) => s.finishTurn())
     tracker.dispatchBySession("parent", (s) => s.closeOpenUnit())
 
     // child does real work
     tracker.dispatchBySession("child", (s) => s.startUnit("u-child", "explore codebase"))
-    tracker.dispatchBySession("child", (s) => s.startTurn("0"))
-    tracker.dispatchBySession("child", (s) => s.appendAssistantText("0", "found 3 files"))
-    tracker.dispatchBySession("child", (s) => s.finishTurn("0"))
+    tracker.dispatchBySession("child", (s) => s.startTurn())
+    tracker.dispatchBySession("child", (s) => s.appendAssistantText("found 3 files"))
+    tracker.dispatchBySession("child", (s) => s.finishTurn())
     tracker.dispatchBySession("child", (s) => s.closeOpenUnit())
 
     tracker.registerChild("parent", "child", 1)
@@ -210,20 +210,20 @@ describe("sub-agent display — tracker grafting (end-to-end)", () => {
   it("collapses >3 sub-agents into a summary node", () => {
     const tracker = new PiSessionTracker()
     tracker.dispatchBySession("p", (s) => s.startUnit("u-p", "big delegate"))
-    tracker.dispatchBySession("p", (s) => s.startTurn("0"))
+    tracker.dispatchBySession("p", (s) => s.startTurn())
     for (let i = 0; i < 5; i++) {
       tracker.dispatchBySession("p", (s) =>
-        s.onToolCall(`c${i}`, "oh_my_pi_delegate_task", "0", { task: `task ${i}`, category: `agent-${i}` }),
+        s.onToolCall(`c${i}`, "oh_my_pi_delegate_task", { task: `task ${i}`, category: `agent-${i}` }),
       )
     }
-    tracker.dispatchBySession("p", (s) => s.finishTurn("0"))
+    tracker.dispatchBySession("p", (s) => s.finishTurn())
     tracker.dispatchBySession("p", (s) => s.closeOpenUnit())
 
     for (let i = 0; i < 5; i++) {
       tracker.dispatchBySession(`child-${i}`, (s) => s.startUnit(`u-${i}`, `task ${i}`))
-      tracker.dispatchBySession(`child-${i}`, (s) => s.startTurn("0"))
-      tracker.dispatchBySession(`child-${i}`, (s) => s.appendAssistantText("0", `result ${i}`))
-      tracker.dispatchBySession(`child-${i}`, (s) => s.finishTurn("0"))
+      tracker.dispatchBySession(`child-${i}`, (s) => s.startTurn())
+      tracker.dispatchBySession(`child-${i}`, (s) => s.appendAssistantText(`result ${i}`))
+      tracker.dispatchBySession(`child-${i}`, (s) => s.finishTurn())
       tracker.dispatchBySession(`child-${i}`, (s) => s.closeOpenUnit())
       tracker.registerChild("p", `child-${i}`, i)
     }
@@ -247,8 +247,8 @@ describe("sub-agent display — tracker grafting (end-to-end)", () => {
   it("treats task / oh_my_pi_subagent as sub-agent too (generic delegate)", () => {
     const s = new PiFlowStore("s1")
     s.startUnit("u1", "delegate")
-    s.startTurn("0")
-    const n = s.onToolCall("c99", "task", "0", { task: "do research" })
+    s.startTurn()
+    const n = s.onToolCall("c99", "task", { task: "do research" })
     assert.equal(n.subtask, true)
     assert.match(n.label, /Sub-agent/)
   })
@@ -294,14 +294,14 @@ describe("orchestrator display", () => {
   it("is produced by PiFlowStore for an empty turn", () => {
     const store = new PiFlowStore("s1", () => 1000)
     store.startUnit("u1", "hello")
-    store.startTurn("t-empty")
+    store.startTurn()
     // no text, no tool calls -> empty
-    store.finishTurn("t-empty")
+    store.finishTurn()
 
     const tree = store.tree()
     const turn = tree.units[0]!.steps[0]!
     assert.equal(turn.type, "orchestration", "empty turn becomes orchestration")
-    assert.equal(turn.label, "Harness · turn t-empty")
+    assert.equal(turn.label, "Harness · turn 0")
     assert.ok(turn.content.includes("harness tick"))
     assert.equal(turn.children.length, 0, "empty orchestration drops the reply child")
   })
@@ -330,21 +330,21 @@ describe("combined — sub-agent + orchestrator", () => {
     const tracker = new PiSessionTracker()
     // parent
     tracker.dispatchBySession("parent", (s) => s.startUnit("u-parent", "delegate"))
-    tracker.dispatchBySession("parent", (s) => s.startTurn("0"))
+    tracker.dispatchBySession("parent", (s) => s.startTurn())
     tracker.dispatchBySession("parent", (s) =>
-      s.onToolCall("c0", "oh_my_pi_delegate_task", "0", { task: "explore", agent: "explore" }),
+      s.onToolCall("c0", "oh_my_pi_delegate_task", { task: "explore", agent: "explore" }),
     )
-    tracker.dispatchBySession("parent", (s) => s.finishTurn("0"))
+    tracker.dispatchBySession("parent", (s) => s.finishTurn())
     tracker.dispatchBySession("parent", (s) => s.closeOpenUnit())
 
     // child: one orchestration tick then real work
     tracker.dispatchBySession("child", (s) => s.startUnit("u-child", "explore"))
-    tracker.dispatchBySession("child", (s) => s.startTurn("empty"))
+    tracker.dispatchBySession("child", (s) => s.startTurn())
     // leave empty -> orchestration
-    tracker.dispatchBySession("child", (s) => s.finishTurn("empty"))
-    tracker.dispatchBySession("child", (s) => s.startTurn("real"))
-    tracker.dispatchBySession("child", (s) => s.appendAssistantText("real", "found files"))
-    tracker.dispatchBySession("child", (s) => s.finishTurn("real"))
+    tracker.dispatchBySession("child", (s) => s.finishTurn())
+    tracker.dispatchBySession("child", (s) => s.startTurn())
+    tracker.dispatchBySession("child", (s) => s.appendAssistantText("found files"))
+    tracker.dispatchBySession("child", (s) => s.finishTurn())
     tracker.dispatchBySession("child", (s) => s.closeOpenUnit())
 
     tracker.registerChild("parent", "child", 1)
@@ -360,7 +360,7 @@ describe("combined — sub-agent + orchestrator", () => {
     const orch = subAgent.querySelector(".step--orchestration")!
     assert.ok(orch, "orchestration must be inside sub-agent")
     assert.ok(orch.classList.contains("step--done"))
-    assert.match(orch.textContent ?? "", /Harness · turn empty/)
+    assert.match(orch.textContent ?? "", /Harness · turn 0/)
 
     // Real work also inside same sub-agent
     assert.match(subAgent.textContent ?? "", /found files/)
@@ -369,9 +369,9 @@ describe("combined — sub-agent + orchestrator", () => {
   it("regular tool calls are NOT subtask — no badge, no subtask class", () => {
     const s = new PiFlowStore("s1")
     s.startUnit("u1", "hello")
-    s.startTurn("0")
-    s.onToolCall("c1", "read_file", "0")
-    s.finishTurn("0")
+    s.startTurn()
+    s.onToolCall("c1", "read_file")
+    s.finishTurn()
     s.closeOpenUnit()
 
     const html = renderFlowHtml(s.tree())

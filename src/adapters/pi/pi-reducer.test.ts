@@ -12,9 +12,9 @@ describe("PiFlowStore", () => {
   it("builds a simple unit with model call and answer", () => {
     const s = store()
     s.startUnit("u1", "Hello agent")
-    s.startTurn("0")
-    s.appendAssistantText("0", "Hi there!")
-    s.finishTurn("0")
+    s.startTurn()
+    s.appendAssistantText("Hi there!")
+    s.finishTurn()
     s.closeOpenUnit()
 
     const tree = s.tree()
@@ -35,8 +35,8 @@ describe("PiFlowStore", () => {
   it("tracks a regular tool call and its result", () => {
     const s = store()
     s.startUnit("u1", "run a tool")
-    s.startTurn("0")
-    s.onToolCall("c1", "bash", "0")
+    s.startTurn()
+    s.onToolCall("c1", "bash")
     s.onToolResult("c1", "bash", "hello from bash", false)
     s.closeOpenUnit()
 
@@ -52,8 +52,8 @@ describe("PiFlowStore", () => {
   it("marks a failed tool call", () => {
     const s = store()
     s.startUnit("u1", "x")
-    s.startTurn("0")
-    s.onToolCall("c1", "bash", "0")
+    s.startTurn()
+    s.onToolCall("c1", "bash")
     s.onToolResult("c1", "bash", "boom", true)
     const unit = s.tree().units[0]!
     const toolCall = unit.steps[0]!.children[0]!.children[0]!
@@ -64,8 +64,8 @@ describe("PiFlowStore", () => {
   it("treats oh_my_pi_delegate_task as subtask", () => {
     const s = store()
     s.startUnit("u1", "delegate")
-    s.startTurn("0")
-    const node = s.onToolCall("c1", "oh_my_pi_delegate_task", "0", { task: "do research", category: "deep" })
+    s.startTurn()
+    const node = s.onToolCall("c1", "oh_my_pi_delegate_task", { task: "do research", category: "deep" })
     assert.equal(node.subtask, true)
     assert.equal(node.label, "Sub-agent: deep")
     assert.equal(node.content, "do research")
@@ -77,8 +77,8 @@ describe("PiFlowStore", () => {
   it("treats oh_my_pi_subagent as subtask with agent name", () => {
     const s = store()
     s.startUnit("u1", "delegate")
-    s.startTurn("0")
-    const node = s.onToolCall("c1", "oh_my_pi_subagent", "0", { agent: "explore", task: "find files" })
+    s.startTurn()
+    const node = s.onToolCall("c1", "oh_my_pi_subagent", { agent: "explore", task: "find files" })
     assert.equal(node.label, "Sub-agent: explore")
     assert.equal(node.subtask, true)
     assert.equal(node.content, "find files")
@@ -87,9 +87,9 @@ describe("PiFlowStore", () => {
   it("appends reasoning via thinking_delta", () => {
     const s = store()
     s.startUnit("u1", "hi")
-    s.startTurn("0")
-    s.appendAssistantText("0", "", "Let me think")
-    s.appendAssistantText("0", "Hello", undefined)
+    s.startTurn()
+    s.appendAssistantText("", "Let me think")
+    s.appendAssistantText("Hello", undefined)
     const unit = s.tree().units[0]!
     const reply = unit.steps[0]!.children[0]!
     assert.equal(reply.reasoning, "Let me think")
@@ -110,13 +110,13 @@ describe("PiFlowStore", () => {
   it("handles multiple turns in one unit", () => {
     const s = store()
     s.startUnit("u1", "do stuff")
-    s.startTurn("0")
-    s.onToolCall("c1", "bash", "0")
+    s.startTurn()
+    s.onToolCall("c1", "bash")
     s.onToolResult("c1", "bash", "out", false)
-    s.finishTurn("0")
-    s.startTurn("1")
-    s.appendAssistantText("1", "all done")
-    s.finishTurn("1")
+    s.finishTurn()
+    s.startTurn()
+    s.appendAssistantText("all done")
+    s.finishTurn()
     s.closeOpenUnit()
     const unit = s.tree().units[0]!
     assert.equal(unit.steps.length, 3)
@@ -127,13 +127,13 @@ describe("PiFlowStore", () => {
   it("converts empty turn into orchestration node instead of hiding", () => {
     const s = store()
     s.startUnit("u1", "delegate a lot")
-    s.startTurn("0")
-    s.onToolCall("c0", "oh_my_pi_delegate_task", "0", { task: "t0", category: "deep" })
-    s.finishTurn("0")
-    s.startTurn("1")
-    s.finishTurn("1")
-    s.startTurn("2")
-    s.finishTurn("2")
+    s.startTurn()
+    s.onToolCall("c0", "oh_my_pi_delegate_task", { task: "t0", category: "deep" })
+    s.finishTurn()
+    s.startTurn()
+    s.finishTurn()
+    s.startTurn()
+    s.finishTurn()
     const unit = s.tree().units[0]!
     assert.equal(unit.steps.length, 3)
     assert.equal(unit.steps[1]!.type, "orchestration")
@@ -147,9 +147,9 @@ describe("PiFlowStore", () => {
   it("ignores delegate_task JSON payload as model text", () => {
     const s = store()
     s.startUnit("u1", "x")
-    s.startTurn("0")
-    s.appendAssistantText("0", '{"i":"explore","path":"/a"}')
-    s.finishTurn("0")
+    s.startTurn()
+    s.appendAssistantText('{"i":"explore","path":"/a"}')
+    s.finishTurn()
     const unit = s.tree().units[0]!
     // should be converted to orchestration because payload is filtered
     assert.equal(unit.steps[0]!.type, "orchestration")
@@ -159,13 +159,13 @@ describe("PiFlowStore", () => {
     let clock = 1000
     const s = new PiFlowStore(SID, () => clock)
     s.startUnit("u1", "x")
-    s.startTurn("0")
+    s.startTurn()
     clock = 1500
-    s.onToolCall("c1", "bash", "0")
+    s.onToolCall("c1", "bash")
     clock = 3600
     s.onToolResult("c1", "bash", "ok", false)
     clock = 4000
-    s.finishTurn("0")
+    s.finishTurn()
 
     const modelCall = s.tree().units[0]!.steps[0]!
     assert.equal(modelCall.startedAt, 1000)
@@ -178,11 +178,11 @@ describe("PiFlowStore", () => {
   it("ignores a delegate_task payload split across streaming deltas", () => {
     const s = store()
     s.startUnit("u1", "x")
-    s.startTurn("0")
+    s.startTurn()
     for (const chunk of ['{"i"', ':"explore"', ',"path":"/a"}']) {
-      s.appendAssistantText("0", chunk)
+      s.appendAssistantText(chunk)
     }
-    s.finishTurn("0")
+    s.finishTurn()
     const unit = s.tree().units[0]!
     assert.equal(unit.steps[0]!.type, "orchestration")
     s.closeOpenUnit()
@@ -192,13 +192,36 @@ describe("PiFlowStore", () => {
   it("keeps real text that merely starts with a brace", () => {
     const s = store()
     s.startUnit("u1", "x")
-    s.startTurn("0")
+    s.startTurn()
     for (const chunk of ["{", ' "hello": true } is valid JSON']) {
-      s.appendAssistantText("0", chunk)
+      s.appendAssistantText(chunk)
     }
-    s.finishTurn("0")
+    s.finishTurn()
     const unit = s.tree().units[0]!
     assert.equal(unit.steps[0]!.type, "model-call")
     assert.match(unit.steps[0]!.children[0]!.content, /is valid JSON/)
+  })
+
+  it("gives turns of different units distinct node ids", () => {
+    const s = store()
+    for (const id of ["u1", "u2"]) {
+      s.startUnit(id, "x")
+      s.startTurn()
+      s.appendAssistantText("hi")
+      s.closeOpenUnit()
+    }
+    const ids = s.tree().units.map((unit) => unit.steps[0]!.id)
+    assert.equal(new Set(ids).size, 2)
+  })
+
+  it("restores a turn closed as empty when its text arrives late", () => {
+    const s = store()
+    s.startUnit("u1", "x")
+    s.startTurn()
+    s.finishTurn()
+    s.appendAssistantText("late")
+    const call = s.tree().units[0]!.steps[0]!
+    assert.equal(call.type, "model-call")
+    assert.equal(call.children[0]!.content, "late")
   })
 })
