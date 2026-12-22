@@ -77,7 +77,7 @@ That same survey produced 106 orchestration nodes covering all four subtypes, an
 `PiFlowStore`:
 - `before_agent_start{prompt}` → `UserRequest` + `Unit`, `turn_start` → `ModelCall/Reply{running}`, `message_update{assistantMessageEvent{type,delta}}` → `appendAssistantText` (filters the `{"i":` delegate payload on the **accumulated** text, so a payload split across deltas is caught too; splits `text_delta`/`thinking_delta`), `tool_call{input}` → `ToolCall` (for `oh_my_pi_delegate_task`/`oh_my_pi_subagent` label from `agent`/`category`), `tool_result`/`tool_execution_end` → `completed|failed`, `markToolRunning`, `turn_end`/`agent_end|settled` → `completed` + `Answer`.
 
-Empty turns without content/tools → `finishTurn` converts `model-call` to `orchestration` (dashed, kept by design instead of hidden).
+A finished turn without content/tools is shown as `orchestration` (dashed, kept by design instead of hidden). `tree()` derives this on read, so content that arrives late still counts.
 
 Only `turn_start`/`turn_end` carry a `turnIndex`, and it restarts at 0 on every continuation, so the store numbers turns itself and assigns text and tools to the newest one. A turn that arrives with no open unit continues the last one: the host resumed after a retry, a compaction, or queued or background work. `before_agent_start` without a human prompt (Pi `messageType:"custom"`, omp `reason:"revive"`) opens no unit; with nothing to continue, its turns go under an `(unknown request)` placeholder. A human message queued mid-run is not shown yet (`.scratch/latest-agents-compat/issues/02`).
 

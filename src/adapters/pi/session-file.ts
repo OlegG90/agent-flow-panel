@@ -71,7 +71,7 @@ function toolTitle(name: string, args: Record<string, unknown> | undefined): str
   return ""
 }
 
-function textOf(blocks: unknown): string {
+export function textOf(blocks: unknown): string {
   if (!Array.isArray(blocks)) {
     return ""
   }

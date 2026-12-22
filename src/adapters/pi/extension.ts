@@ -3,20 +3,15 @@ import { Type } from "typebox"
 import { renderTree } from "../../flow/render.ts"
 import { createPanelServer } from "../../server/panel-server.ts"
 import { openInBrowser } from "../../server/open-browser.ts"
-import { SUBTASK_TOOLS } from "./pi-reducer.ts"
+import { SUBTASK_TOOLS, type PiFlowStore } from "./pi-reducer.ts"
 import { PiSessionTracker } from "./pi-session-tracker.ts"
+import { textOf } from "./session-file.ts"
 import { VERSION } from "../../version.ts"
 
 /** Session files are named `<timestamp>_<session-id>.jsonl`; the host may use either path separator. */
 export function sessionIDFromFile(file: string): string {
   const base = file.split(/[\\/]/).pop() ?? file
   return base.replace(/\.jsonl$/i, "").replace(/^[^_]*_/, "")
-}
-
-function textOf(content: readonly { type: string }[]): string {
-  return content
-    .flatMap((block) => ("text" in block && typeof block.text === "string" ? [block.text] : []))
-    .join("\n")
 }
 
 export default function piExtension(pi: ExtensionAPI): void {
@@ -39,10 +34,13 @@ export default function piExtension(pi: ExtensionAPI): void {
     return lastActiveSessionID
   }
 
+  function dispatch(ctx: ExtensionContext, fn: (store: PiFlowStore) => void): void {
+    tracker.dispatchBySession(activeSession(ctx), fn)
+  }
+
   async function openPanel(sessionID: string, reset: boolean): Promise<string> {
     if (reset) tracker.reset()
     tracker.setActiveSession(sessionID)
-    lastActiveSessionID = sessionID
     try {
       await panelServer.start()
     } catch (err) {
@@ -83,8 +81,7 @@ export default function piExtension(pi: ExtensionAPI): void {
   })
 
   pi.on("turn_start", async (_event, ctx) => {
-    const sid = activeSession(ctx)
-    tracker.dispatchBySession(sid, (store) => store.startTurn())
+    dispatch(ctx, (store) => store.startTurn())
   })
 
   pi.on("message_update", async (event, ctx) => {
@@ -101,15 +98,14 @@ export default function piExtension(pi: ExtensionAPI): void {
   })
 
   pi.on("tool_call", async (event, ctx) => {
-    const sid = activeSession(ctx)
-    tracker.dispatchBySession(sid, (store) => {
+    dispatch(ctx, (store) => {
       store.onToolCall(event.toolCallId, event.toolName, event.input as Record<string, unknown>)
     })
   })
 
   pi.on("tool_result", async (event, ctx) => {
     const sid = activeSession(ctx)
-    const content = textOf(event.content ?? []) || event.content
+    const content = textOf(event.content) || event.content
     tracker.dispatchBySession(sid, (store) => {
       store.onToolResult(event.toolCallId, event.toolName, content, event.isError)
     })
@@ -118,20 +114,17 @@ export default function piExtension(pi: ExtensionAPI): void {
   // Mirrors tool_result but fires even for forked delegates.
   pi.on("tool_execution_end", async (event, ctx) => {
     if (!SUBTASK_TOOLS.has(event.toolName)) return
-    const sid = activeSession(ctx)
-    tracker.dispatchBySession(sid, (store) => {
+    dispatch(ctx, (store) => {
       store.onToolResult(event.toolCallId, event.toolName, event.result ?? "", event.isError)
     })
   })
 
   pi.on("tool_execution_start", async (event, ctx) => {
-    const sid = activeSession(ctx)
-    tracker.dispatchBySession(sid, (store) => store.markToolRunning(event.toolCallId))
+    dispatch(ctx, (store) => store.markToolRunning(event.toolCallId))
   })
 
   pi.on("turn_end", async (_event, ctx) => {
-    const sid = activeSession(ctx)
-    tracker.dispatchBySession(sid, (store) => store.finishTurn())
+    dispatch(ctx, (store) => store.finishTurn())
   })
 
   // A run can go on after `agent_end` (retry, compaction, queued or background
@@ -139,14 +132,13 @@ export default function piExtension(pi: ExtensionAPI): void {
   pi.on("agent_end", async (event, ctx) => {
     // omp announces a loop its own next loop replaces, and may do so after that
     // loop has started; closing then would cut off a turn that is running.
-    if ("willContinue" in event && event.willContinue && !("awaitingAsyncWork" in event && event.awaitingAsyncWork)) return
-    const sid = activeSession(ctx)
-    tracker.dispatchBySession(sid, (store) => store.closeOpenUnit())
+    const { willContinue, awaitingAsyncWork } = event as { willContinue?: boolean; awaitingAsyncWork?: boolean }
+    if (willContinue && !awaitingAsyncWork) return
+    dispatch(ctx, (store) => store.closeOpenUnit())
   })
 
   pi.on("agent_settled", async (_event, ctx) => {
-    const sid = activeSession(ctx)
-    tracker.dispatchBySession(sid, (store) => store.closeOpenUnit())
+    dispatch(ctx, (store) => store.closeOpenUnit())
   })
 
   pi.on("session_shutdown", async () => {
