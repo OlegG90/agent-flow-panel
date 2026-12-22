@@ -6,28 +6,19 @@ import { openInBrowser } from "../../server/open-browser.ts"
 import { PiSessionTracker } from "./pi-session-tracker.ts"
 import { VERSION } from "../../version.ts"
 
-function stringField(value: unknown, key: string): string | undefined {
-  if (value !== null && typeof value === "object" && key in value) {
-    const candidate = (value as Record<string, unknown>)[key]
-    return typeof candidate === "string" ? candidate : undefined
-  }
-  return undefined
+/** Tools that hand work to a sub-agent; their outcome may only arrive via `tool_execution_end`. */
+const DELEGATE_TOOLS = new Set(["oh_my_pi_delegate_task", "oh_my_pi_subagent", "task"])
+
+/** Session files are named `<timestamp>_<session-id>.jsonl`; the host may use either path separator. */
+export function sessionIDFromFile(file: string): string {
+  const base = file.split(/[\\/]/).pop() ?? file
+  return base.replace(/\.jsonl$/i, "").replace(/^[^_]*_/, "")
 }
 
-function numberField(value: unknown, key: string): number | undefined {
-  if (value !== null && typeof value === "object" && key in value) {
-    const candidate = (value as Record<string, unknown>)[key]
-    return typeof candidate === "number" ? candidate : undefined
-  }
-  return undefined
-}
-
-function objectField(value: unknown, key: string): Record<string, unknown> | undefined {
-  if (value !== null && typeof value === "object" && key in value) {
-    const candidate = (value as Record<string, unknown>)[key]
-    return candidate !== null && typeof candidate === "object" ? (candidate as Record<string, unknown>) : undefined
-  }
-  return undefined
+function textOf(content: readonly { type: string }[]): string {
+  return content
+    .flatMap((block) => ("text" in block && typeof block.text === "string" ? [block.text] : []))
+    .join("\n")
 }
 
 export default function piExtension(pi: ExtensionAPI): void {
@@ -65,160 +56,96 @@ export default function piExtension(pi: ExtensionAPI): void {
     return url
   }
 
-  // Pi fork sessions: `session_start` with reason `fork` carries previousSessionFile.
-  // We correlate via previousSessionFile basename or lastActiveSessionID fallback.
-  pi.on("session_start", async (event: unknown, ctx) => {
-    const reason = stringField(event, "reason")
-    if (reason !== "fork") return
+  // Event parameters are deliberately left to inference: Pi's own types are what
+  // catch a read of a field the event does not have.
+  pi.on("session_start", async (event, ctx) => {
+    if (event.reason !== "fork") return
     const childID = ctx.sessionManager.getSessionId()
     if (!childID) return
-    const prevFile = stringField(event, "previousSessionFile")
-    let parentID: string | undefined
-    if (prevFile) {
-      const base = prevFile.split("/").pop() ?? prevFile.split("\\").pop() ?? prevFile
-      parentID = base.replace(/\.json$/i, "")
-    }
-    parentID ??= lastActiveSessionID
+    const parentID = event.previousSessionFile
+      ? sessionIDFromFile(event.previousSessionFile)
+      : lastActiveSessionID
     if (parentID && parentID !== childID) {
       tracker.registerChild(parentID, childID)
     }
   })
 
-  pi.on("before_agent_start", async (event: unknown, ctx) => {
-    const prompt = stringField(event, "prompt") ?? ""
-    const sid = ctx.sessionManager.getSessionId() ?? prompt.slice(0, 32)
+  pi.on("before_agent_start", async (event, ctx) => {
+    const sid = ctx.sessionManager.getSessionId() ?? "default"
     tracker.setActiveSession(sid)
     lastActiveSessionID = sid
-    tracker.dispatchBySession(sid, (store) => {
-      const unitId = `pi-${Date.now()}`
-      store.startUnit(unitId, prompt)
-    })
+    // Not every run answers a new request: Pi also starts one for an extension's
+    // custom message, and omp for a revived sub-agent. Those continue the last unit.
+    if (!("prompt" in event) || ("reason" in event && event.reason === "revive")) return
+    tracker.dispatchBySession(sid, (store) => store.startUnit(`pi-${Date.now()}`, event.prompt))
   })
 
-  pi.on("turn_start", async (event: unknown, ctx) => {
-    const turnIndex = numberField(event, "turnIndex") ?? 0
+  pi.on("turn_start", async (_event, ctx) => {
     const sid = ctx.sessionManager.getSessionId() ?? "default"
-    tracker.dispatchBySession(sid, (store) => store.startTurn(String(turnIndex)))
+    tracker.dispatchBySession(sid, (store) => store.startTurn())
   })
 
-  pi.on("message_update", async (event: unknown, ctx) => {
+  pi.on("message_update", async (event, ctx) => {
     const sid = ctx.sessionManager.getSessionId() ?? "default"
     lastActiveSessionID = sid
-    const msg = objectField(event, "message")
-    if (!msg || msg["role"] !== "assistant") return
-    const turnIndex = numberField(event, "turnIndex")
-    let turnId = "0"
-    if (turnIndex !== undefined) turnId = String(turnIndex)
-    else {
-      const id = stringField(msg, "id")
-      if (id) turnId = id
-    }
-    const assistantMessageEvent = objectField(event, "assistantMessageEvent")
-    const eventType = assistantMessageEvent ? stringField(assistantMessageEvent, "type") : undefined
-    const delta = assistantMessageEvent ? stringField(assistantMessageEvent, "delta") ?? "" : ""
-    // Only handle real streaming deltas. Ignore fallback via msg.content —
+    if (event.message.role !== "assistant") return
+    // Only real streaming deltas count. `message.content` is not a fallback:
     // under oh-my-pi it contains task JSON ({"i":...}) and creates phantom text.
-    if (!delta) return
-    // thinking_delta vs text_delta — route to reasoning vs text
-    if (eventType === "thinking_delta" || eventType === "thinking_start" || eventType === "thinking_end") {
-      tracker.dispatchBySession(sid, (store) => store.appendAssistantText(turnId, "", delta))
-    } else if (eventType === "text_delta" || eventType === "text_start" || eventType === "text_end") {
-      tracker.dispatchBySession(sid, (store) => store.appendAssistantText(turnId, delta, undefined))
-    } else if (eventType === undefined) {
-      // non-streaming fallback only when we have an explicit delta; msg.content is ignored
-      tracker.dispatchBySession(sid, (store) => store.appendAssistantText(turnId, delta, undefined))
+    const update = event.assistantMessageEvent
+    if (update.type === "thinking_delta") {
+      tracker.dispatchBySession(sid, (store) => store.appendAssistantText("", update.delta))
+    } else if (update.type === "text_delta") {
+      tracker.dispatchBySession(sid, (store) => store.appendAssistantText(update.delta))
     }
   })
 
-  pi.on("tool_call", async (event: unknown, ctx) => {
+  pi.on("tool_call", async (event, ctx) => {
     const sid = ctx.sessionManager.getSessionId() ?? "default"
     lastActiveSessionID = sid
-    const toolCallId = stringField(event, "toolCallId") ?? "unknown"
-    const toolName = stringField(event, "toolName") ?? "unknown"
-    const input = objectField(event, "input") as Record<string, unknown> | undefined
-    const turnIndex = numberField(event, "turnIndex")
-    const turnId = turnIndex !== undefined ? String(turnIndex) : "0"
     tracker.dispatchBySession(sid, (store) => {
-      store.onToolCall(toolCallId, toolName, turnId, input)
+      store.onToolCall(event.toolCallId, event.toolName, event.input as Record<string, unknown>)
     })
   })
 
-  pi.on("tool_result", async (event: unknown, ctx) => {
+  pi.on("tool_result", async (event, ctx) => {
     const sid = ctx.sessionManager.getSessionId() ?? "default"
     lastActiveSessionID = sid
-    const toolCallId = stringField(event, "toolCallId") ?? "unknown"
-    const toolName = stringField(event, "toolName") ?? "unknown"
-    let content: unknown = objectField(event, "details") ?? ""
-    if (event !== null && typeof event === "object" && "content" in event) {
-      const candidate = (event as Record<string, unknown>)["content"]
-      if (candidate !== undefined) content = candidate
-      // Pi content is (TextContent|ImageContent)[] — extract text
-      if (Array.isArray(candidate)) {
-        const texts = (candidate as unknown[])
-          .filter((c): c is Record<string, unknown> => typeof c === "object" && c !== null && "type" in c)
-          .filter((c) => c["type"] === "text" && typeof c["text"] === "string")
-          .map((c) => c["text"] as string)
-        if (texts.length > 0) content = texts.join("\n")
-      }
-    }
-    let isError = false
-    if (event !== null && typeof event === "object" && "isError" in event) {
-      const candidate = (event as Record<string, unknown>)["isError"]
-      if (typeof candidate === "boolean") isError = candidate
-    }
+    const content = textOf(event.content) || event.content
     tracker.dispatchBySession(sid, (store) => {
-      store.onToolResult(toolCallId, toolName, content, isError)
+      store.onToolResult(event.toolCallId, event.toolName, content, event.isError)
     })
   })
 
-  // Tool execution lifecycle mirrors tool_result but fires even for forked delegates
-  pi.on("tool_execution_end", async (event: unknown, ctx) => {
+  // Mirrors tool_result but fires even for forked delegates.
+  pi.on("tool_execution_end", async (event, ctx) => {
+    if (!DELEGATE_TOOLS.has(event.toolName)) return
     const sid = ctx.sessionManager.getSessionId() ?? "default"
-    const toolCallId = stringField(event, "toolCallId")
-    const toolName = stringField(event, "toolName")
-    if (!toolCallId || !toolName) return
-    const result = objectField(event, "result")
-    const isError = (() => {
-      if (event !== null && typeof event === "object" && "isError" in event) {
-        const v = (event as Record<string, unknown>)["isError"]
-        return typeof v === "boolean" ? v : false
-      }
-      return false
-    })()
-    // Only handle delegate tools via execution_end if not already completed via tool_result
-    if (toolName === "oh_my_pi_delegate_task" || toolName === "oh_my_pi_subagent" || toolName === "task") {
-      tracker.dispatchBySession(sid, (store) => {
-        store.onToolResult(toolCallId, toolName, result ?? "", isError)
-      })
-    }
+    tracker.dispatchBySession(sid, (store) => {
+      store.onToolResult(event.toolCallId, event.toolName, event.result ?? "", event.isError)
+    })
   })
 
-  pi.on("tool_execution_start", async (event: unknown, ctx) => {
+  pi.on("tool_execution_start", async (event, ctx) => {
     const sid = ctx.sessionManager.getSessionId() ?? "default"
     lastActiveSessionID = sid
-    const toolCallId = stringField(event, "toolCallId")
-    if (!toolCallId) return
-    tracker.dispatchBySession(sid, (store) => store.markToolRunning(toolCallId))
+    tracker.dispatchBySession(sid, (store) => store.markToolRunning(event.toolCallId))
   })
 
-  pi.on("tool_execution_update", async () => {
-    // Reserved for streaming partialResult — currently no-op to avoid noisy updates.
-  })
-
-  pi.on("turn_end", async (event: unknown, ctx) => {
+  pi.on("turn_end", async (_event, ctx) => {
     const sid = ctx.sessionManager.getSessionId() ?? "default"
     lastActiveSessionID = sid
-    const turnIndex = numberField(event, "turnIndex") ?? 0
-    tracker.dispatchBySession(sid, (store) => store.finishTurn(String(turnIndex)))
+    tracker.dispatchBySession(sid, (store) => store.finishTurn())
   })
 
-  pi.on("agent_end", async (_event: unknown, ctx) => {
+  // A run can go on after `agent_end` (retry, compaction, queued or background
+  // work); the store reopens the unit when the next turn starts.
+  pi.on("agent_end", async (_event, ctx) => {
     const sid = ctx.sessionManager.getSessionId() ?? "default"
     lastActiveSessionID = sid
     tracker.dispatchBySession(sid, (store) => store.closeOpenUnit())
   })
 
-  pi.on("agent_settled", async (_event: unknown, ctx) => {
+  pi.on("agent_settled", async (_event, ctx) => {
     const sid = ctx.sessionManager.getSessionId() ?? "default"
     lastActiveSessionID = sid
     tracker.dispatchBySession(sid, (store) => store.closeOpenUnit())

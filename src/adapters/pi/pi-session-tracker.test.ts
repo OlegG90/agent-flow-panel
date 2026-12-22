@@ -4,23 +4,23 @@ import { PiSessionTracker } from "./pi-session-tracker.ts"
 
 function simpleSession(tracker: PiSessionTracker, sid: string, prompt = "Hello"): void {
   tracker.dispatchBySession(sid, (s) => s.startUnit(`u-${sid}`, prompt))
-  tracker.dispatchBySession(sid, (s) => s.startTurn("0"))
-  tracker.dispatchBySession(sid, (s) => s.appendAssistantText("0", "Hi there!"))
-  tracker.dispatchBySession(sid, (s) => s.finishTurn("0"))
+  tracker.dispatchBySession(sid, (s) => s.startTurn())
+  tracker.dispatchBySession(sid, (s) => s.appendAssistantText("Hi there!"))
+  tracker.dispatchBySession(sid, (s) => s.finishTurn())
   tracker.dispatchBySession(sid, (s) => s.closeOpenUnit())
 }
 
 function parentWithLaunch(tracker: PiSessionTracker, sid: string, agent = "explore"): void {
   tracker.dispatchBySession(sid, (s) => s.startUnit(`u-${sid}`, "delegate"))
-  tracker.dispatchBySession(sid, (s) => s.startTurn("0"))
-  tracker.dispatchBySession(sid, (s) => s.onToolCall("c0", "oh_my_pi_delegate_task", "0", { task: "do it", category: agent }))
+  tracker.dispatchBySession(sid, (s) => s.startTurn())
+  tracker.dispatchBySession(sid, (s) => s.onToolCall("c0", "oh_my_pi_delegate_task", { task: "do it", category: agent }))
 }
 
 function childSession(tracker: PiSessionTracker, sid: string, request: string): void {
   tracker.dispatchBySession(sid, (s) => s.startUnit(`u-${sid}`, request))
-  tracker.dispatchBySession(sid, (s) => s.startTurn("0"))
-  tracker.dispatchBySession(sid, (s) => s.appendAssistantText("0", "found it"))
-  tracker.dispatchBySession(sid, (s) => s.finishTurn("0"))
+  tracker.dispatchBySession(sid, (s) => s.startTurn())
+  tracker.dispatchBySession(sid, (s) => s.appendAssistantText("found it"))
+  tracker.dispatchBySession(sid, (s) => s.finishTurn())
   tracker.dispatchBySession(sid, (s) => s.closeOpenUnit())
 }
 
@@ -86,8 +86,8 @@ describe("PiSessionTracker", () => {
   it("matches two sub-agents to their children in creation order", () => {
     const tracker = new PiSessionTracker()
     parentWithLaunch(tracker, "a", "explore")
-    tracker.dispatchBySession("a", (s) => s.startTurn("1"))
-    tracker.dispatchBySession("a", (s) => s.onToolCall("c1", "oh_my_pi_subagent", "1", { agent: "plan", task: "plan that" }))
+    tracker.dispatchBySession("a", (s) => s.startTurn())
+    tracker.dispatchBySession("a", (s) => s.onToolCall("c1", "oh_my_pi_subagent", { agent: "plan", task: "plan that" }))
     tracker.registerChild("a", "b", 5)
     tracker.registerChild("a", "c", 2)
     // children creation order: c (2) before b (5)
@@ -107,13 +107,13 @@ describe("PiSessionTracker", () => {
     tracker.registerChild("a", "b", 1)
     // b session: keep unit open for nested delegate (don't close before second turn)
     tracker.dispatchBySession("b", (s) => s.startUnit("u-b", "research this"))
-    tracker.dispatchBySession("b", (s) => s.startTurn("0"))
-    tracker.dispatchBySession("b", (s) => s.appendAssistantText("0", "found it"))
-    tracker.dispatchBySession("b", (s) => s.finishTurn("0"))
+    tracker.dispatchBySession("b", (s) => s.startTurn())
+    tracker.dispatchBySession("b", (s) => s.appendAssistantText("found it"))
+    tracker.dispatchBySession("b", (s) => s.finishTurn())
     // second turn in same unit (no close yet)
-    tracker.dispatchBySession("b", (s) => s.startTurn("1"))
-    tracker.dispatchBySession("b", (s) => s.onToolCall("c-b1", "oh_my_pi_delegate_task", "1", { task: "dig deeper", category: "deep" }))
-    tracker.dispatchBySession("b", (s) => s.finishTurn("1"))
+    tracker.dispatchBySession("b", (s) => s.startTurn())
+    tracker.dispatchBySession("b", (s) => s.onToolCall("c-b1", "oh_my_pi_delegate_task", { task: "dig deeper", category: "deep" }))
+    tracker.dispatchBySession("b", (s) => s.finishTurn())
     tracker.dispatchBySession("b", (s) => s.closeOpenUnit())
     tracker.registerChild("b", "c", 2)
     childSession(tracker, "c", "dig deeper")
@@ -131,8 +131,8 @@ describe("PiSessionTracker", () => {
     const tracker = new PiSessionTracker()
     tracker.dispatchBySession("a", (s) => s.startUnit("u-a", "delegate a lot"))
     for (let i = 0; i < 5; i++) {
-      tracker.dispatchBySession("a", (s) => s.startTurn(String(i)))
-      tracker.dispatchBySession("a", (s) => s.onToolCall(`c${i}`, "oh_my_pi_delegate_task", String(i), { task: `t${i}`, category: `agent${i + 1}` }))
+      tracker.dispatchBySession("a", (s) => s.startTurn())
+      tracker.dispatchBySession("a", (s) => s.onToolCall(`c${i}`, "oh_my_pi_delegate_task", { task: `t${i}`, category: `agent${i + 1}` }))
     }
     for (let i = 0; i < 5; i++) {
       tracker.registerChild("a", `c${i + 1}`, i + 1)

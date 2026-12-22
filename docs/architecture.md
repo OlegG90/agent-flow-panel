@@ -75,9 +75,11 @@ That same survey produced 106 orchestration nodes covering all four subtypes, an
 ### Pi / omp (`adapters/pi/`)
 
 `PiFlowStore`:
-- `before_agent_start{prompt}` → `UserRequest` + `Unit`, `turn_start{turnIndex}` → `ModelCall/Reply{running}`, `message_update{assistantMessageEvent{type,delta}}` → `appendAssistantText` (filters the `{"i":` delegate payload on the **accumulated** text, so a payload split across deltas is caught too; splits `text_delta`/`thinking_delta`), `tool_call{input}` → `ToolCall` (for `oh_my_pi_delegate_task`/`oh_my_pi_subagent` label from `agent`/`category`), `tool_result`/`tool_execution_end` → `completed|failed`, `markToolRunning`, `turn_end`/`agent_end|settled` → `completed` + `Answer`.
+- `before_agent_start{prompt}` → `UserRequest` + `Unit`, `turn_start` → `ModelCall/Reply{running}`, `message_update{assistantMessageEvent{type,delta}}` → `appendAssistantText` (filters the `{"i":` delegate payload on the **accumulated** text, so a payload split across deltas is caught too; splits `text_delta`/`thinking_delta`), `tool_call{input}` → `ToolCall` (for `oh_my_pi_delegate_task`/`oh_my_pi_subagent` label from `agent`/`category`), `tool_result`/`tool_execution_end` → `completed|failed`, `markToolRunning`, `turn_end`/`agent_end|settled` → `completed` + `Answer`.
 
 Empty turns without content/tools → `finishTurn` converts `model-call` to `orchestration` (dashed, kept by design instead of hidden).
+
+Only `turn_start`/`turn_end` carry a `turnIndex`, and it restarts at 0 on every continuation, so the store numbers turns itself and assigns text and tools to the newest one. A turn that arrives with no open unit continues the last one: the host resumed after a retry, a compaction, or queued or background work. `before_agent_start` without a human prompt (Pi `messageType:"custom"`, omp `reason:"revive"`) opens no unit.
 
 Pi events carry no timestamps, so `PiFlowStore(sessionID, now = Date.now)` takes an injectable clock and stamps the wall clock it observes; tokens/cost are unavailable on this platform.
 
@@ -87,7 +89,7 @@ Note the observation gap: omp's `-p` mode exits as soon as the answer lands, tak
 
 omp itself, though, is scriptable through `--mode=rpc`: newline-delimited JSON on stdin, where `type` names the rpc command and the text goes in `message` (`text`/`prompt`/`input` all fail with `e.trimStart`). It answers with an `available_commands_update` frame carrying the whole command registry and, for each entry, a `source` of `builtin` / `skill` / `extension` / `custom` / `file` — which is how the `.claude/commands/` shadowing was established rather than guessed. `prompt_result{agentInvoked}` says whether the model was involved at all, and `--config <overlay.yml>` tries a configuration without touching the real one.
 
-`PiSessionTracker extends BaseSessionTracker<PiFlowStore>` — adds `dispatchBySession` and defaults the fork ordering key to `Date.now()` (Pi's `session_start{reason:"fork", previousSessionFile}` carries no timestamp; parent id = basename without `.json`, fallback `lastActiveSessionID`).
+`PiSessionTracker extends BaseSessionTracker<PiFlowStore>` — adds `dispatchBySession` and defaults the fork ordering key to `Date.now()` (Pi's `session_start{reason:"fork", previousSessionFile}` carries no timestamp; parent id = the `<id>` in `<timestamp>_<id>.jsonl`, fallback `lastActiveSessionID`).
 
 ## Build & entry points
 

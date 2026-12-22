@@ -29,7 +29,8 @@ const SUBTASK_TOOLS: Record<string, true> = {
 }
 
 interface TurnState {
-  id: string
+  /** Position within the unit. */
+  index: number
   modelCall: StepNode
   modelReply: StepNode
   text: string
@@ -51,7 +52,6 @@ interface UnitState {
   steps: StepNode[]
   plan: PlanItem[]
   turns: TurnState[]
-  closed: boolean
 }
 
 export class PiFlowStore {
@@ -59,7 +59,6 @@ export class PiFlowStore {
   private readonly units: UnitState[] = []
   private openUnit: UnitState | null = null
   private readonly toolNodes = new Map<string, StepNode>()
-  private pendingRequest = ""
   private readonly now: () => number
 
   /**
@@ -84,7 +83,7 @@ export class PiFlowStore {
   }
 
   // Called from before_agent_start — user prompt becomes Unit
-  startUnit(id: string, prompt: string): void {
+  startUnit(id: string, prompt: string): UnitState {
     this.closeOpenUnit()
     const unit: UnitState = {
       id,
@@ -92,49 +91,52 @@ export class PiFlowStore {
       steps: [],
       plan: [],
       turns: [],
-      closed: false,
     }
     this.units.push(unit)
     this.openUnit = unit
     this.toolNodes.clear()
-    this.pendingRequest = ""
+    return unit
   }
 
-  private ensureOpenUnit(id: string): UnitState {
-    if (!this.openUnit) {
-      this.startUnit(id, this.pendingRequest || "(unknown request)")
-      this.pendingRequest = ""
+  /**
+   * A turn without a preceding `before_agent_start` continues the last request:
+   * the host resumed after a retry, a compaction, or queued or background work.
+   */
+  private ensureOpenUnit(): UnitState {
+    if (this.openUnit) return this.openUnit
+    const last = this.units.at(-1)
+    if (!last) {
+      return this.startUnit("unit-0", "(unknown request)")
     }
-    return this.openUnit as UnitState
-  }
-
-  setPendingRequest(text: string): void {
-    if (!this.openUnit) {
-      this.pendingRequest = text
+    if (last.steps.at(-1)?.type === "answer") {
+      last.steps.pop()
     }
+    this.openUnit = last
+    return last
   }
 
-  startTurn(turnId: string): void {
-    const unit = this.ensureOpenUnit(turnId)
-    if (unit.turns.find((t) => t.id === turnId)) return
-    const modelCall = makeNode(`mc-${turnId}`, "model-call", "Model call", "running")
-    const modelReply = makeNode(`mr-${turnId}`, "model-reply", "Model reply", "running")
+  /**
+   * Only `turn_start`/`turn_end` carry a turn index, and it restarts at 0 on every
+   * continuation, so turns are numbered here and events belong to the newest one.
+   */
+  startTurn(): TurnState {
+    const unit = this.ensureOpenUnit()
+    this.finishTurn()
+    const index = unit.turns.length
+    const modelCall = makeNode(`mc-${unit.id}-${index}`, "model-call", "Model call", "running")
+    const modelReply = makeNode(`mr-${unit.id}-${index}`, "model-reply", "Model reply", "running")
     modelCall.children.push(modelReply)
     modelCall.startedAt = this.now()
     modelReply.startedAt = modelCall.startedAt
     unit.steps.push(modelCall)
-    unit.turns.push({ id: turnId, modelCall, modelReply, text: "", reasoning: "" })
+    const turn: TurnState = { index, modelCall, modelReply, text: "", reasoning: "" }
+    unit.turns.push(turn)
+    return turn
   }
 
-  appendAssistantText(turnId: string, delta: string, reasoningDelta?: string): void {
-    const unit = this.openUnit
-    if (!unit) return
-    let turn = unit.turns.find((t) => t.id === turnId)
-    if (!turn) {
-      this.startTurn(turnId)
-      turn = unit.turns.find((t) => t.id === turnId)
-      if (!turn) return
-    }
+  appendAssistantText(delta: string, reasoningDelta?: string): void {
+    if (!this.openUnit) return
+    const turn = this.openUnit.turns.at(-1) ?? this.startTurn()
     // Filter on the accumulated text, not on the individual delta: streaming
     // splits the payload JSON across deltas, so no single delta is decisive.
     if (delta) {
@@ -147,11 +149,9 @@ export class PiFlowStore {
     }
   }
 
-  finishTurn(turnId: string): void {
-    const unit = this.openUnit
-    if (!unit) return
-    const turn = unit.turns.find((t) => t.id === turnId)
-    if (!turn) return
+  finishTurn(): void {
+    const turn = this.openUnit?.turns.at(-1)
+    if (turn?.modelCall.state !== "running") return
     turn.modelCall.state = "completed"
     turn.modelReply.state = "completed"
     turn.modelCall.endedAt = this.now()
@@ -166,7 +166,7 @@ export class PiFlowStore {
     const hasTools = turn.modelReply.children.length > 0
     if (!hasContent && !hasTools) {
       turn.modelCall.type = "orchestration"
-      turn.modelCall.label = `Harness · turn ${turnId}`
+      turn.modelCall.label = `Harness · turn ${turn.index}`
       turn.modelCall.content =
         "harness tick — no model output, no tools (worktree/queue housekeeping)"
       turn.modelCall.children = []
@@ -176,15 +176,10 @@ export class PiFlowStore {
   }
 
   // Pi: tool_call event — before execution, can mutate input. We create ToolCall node.
-  onToolCall(toolCallId: string, toolName: string, turnId: string, input?: Record<string, unknown>): StepNode {
+  onToolCall(toolCallId: string, toolName: string, input?: Record<string, unknown>): StepNode {
     let node = this.toolNodes.get(toolCallId)
     if (node) return node
-    const unit = this.ensureOpenUnit(turnId)
-    let turn = unit.turns.find((t) => t.id === turnId)
-    if (!turn) {
-      this.startTurn(turnId)
-      turn = unit.turns.find((t) => t.id === turnId)!
-    }
+    const turn = this.ensureOpenUnit().turns.at(-1) ?? this.startTurn()
     const isSubtask = SUBTASK_TOOLS[toolName] === true
     let label = isSubtask ? `Sub-agent: ${toolName}` : `Tool: ${toolName}`
     let content = ""
@@ -209,7 +204,7 @@ export class PiFlowStore {
     const node = this.toolNodes.get(toolCallId)
     if (!node) {
       // No prior tool_call — create synthetic node (e.g. if we missed turn_start)
-      this.onToolCall(toolCallId, toolName, toolCallId)
+      this.onToolCall(toolCallId, toolName)
       return this.onToolResult(toolCallId, toolName, result, isError)
     }
     node.endedAt = this.now()
@@ -255,11 +250,10 @@ export class PiFlowStore {
 
   closeOpenUnit(): void {
     const unit = this.openUnit
-    if (!unit || unit.closed) return
-    unit.closed = true
+    if (!unit) return
     const last = unit.turns.at(-1)
     if (last) {
-      this.finishTurn(last.id)
+      this.finishTurn()
       const answer = makeAnswer(unit.id, visibleText(last))
       if (answer) {
         unit.steps.push(answer)
