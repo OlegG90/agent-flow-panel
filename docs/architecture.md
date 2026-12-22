@@ -79,9 +79,9 @@ That same survey produced 106 orchestration nodes covering all four subtypes, an
 
 Empty turns without content/tools → `finishTurn` converts `model-call` to `orchestration` (dashed, kept by design instead of hidden).
 
-Only `turn_start`/`turn_end` carry a `turnIndex`, and it restarts at 0 on every continuation, so the store numbers turns itself and assigns text and tools to the newest one. A turn that arrives with no open unit continues the last one: the host resumed after a retry, a compaction, or queued or background work. `before_agent_start` without a human prompt (Pi `messageType:"custom"`, omp `reason:"revive"`) opens no unit.
+Only `turn_start`/`turn_end` carry a `turnIndex`, and it restarts at 0 on every continuation, so the store numbers turns itself and assigns text and tools to the newest one. A turn that arrives with no open unit continues the last one: the host resumed after a retry, a compaction, or queued or background work. `before_agent_start` without a human prompt (Pi `messageType:"custom"`, omp `reason:"revive"`) opens no unit; with nothing to continue, its turns go under an `(unknown request)` placeholder. A human message queued mid-run is not shown yet (`.scratch/latest-agents-compat/issues/02`).
 
-Pi events carry no timestamps, so `PiFlowStore(sessionID, now = Date.now)` takes an injectable clock and stamps the wall clock it observes; tokens/cost are unavailable on this platform.
+Most Pi events carry no timestamp, so `PiFlowStore(sessionID, now = Date.now)` takes an injectable clock and stamps the wall clock it observes; tokens/cost are unavailable on this platform.
 
 **What omp actually provides, measured.** Running `omp -e dist/pi/extension.js` (omp 18.0.8) confirms the extension loads — it announces itself under `FLOW_PANEL_DEBUG`. Driving the built bundle through the documented event sequence then shows what the adapter can and cannot render: **duration only**, no token counts and no cost, because Pi's events carry neither. `oh_my_pi_delegate_task` is recognised as a sub-agent launch, and a turn with no text, reasoning or tools becomes `Orchestration`.
 

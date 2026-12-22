@@ -169,6 +169,35 @@ describe("pi extension events", () => {
     })
   }
 
+  it("keeps a running turn when omp reports the replaced loop late", async () => {
+    const pi = harness()
+    await pi.fire("before_agent_start", { reason: "prompt", prompt: "Do it" })
+    await pi.fire("turn_start", { turnIndex: 0 })
+    await pi.fire("agent_end", { messages: [], willContinue: true })
+    await pi.fire("message_update", {
+      message: { role: "assistant", content: [] },
+      assistantMessageEvent: { type: "text_delta", delta: "still here" },
+    })
+    await pi.fire("turn_end", { turnIndex: 0 })
+    await pi.fire("agent_end", { messages: [] })
+
+    const tree = await treeOf(pi)
+    assert.doesNotMatch(tree, /Harness/)
+    assert.match(tree, /Answer: still here/)
+  })
+
+  it("keeps the earlier answer when a resumed run says nothing", async () => {
+    const pi = harness()
+    await pi.fire("before_agent_start", { messageType: "user", prompt: "Do it" })
+    await turn(pi, 0, "done")
+    await pi.fire("agent_end", { messages: [] })
+    await pi.fire("turn_start", { turnIndex: 0 })
+    await pi.fire("turn_end", { turnIndex: 0 })
+    await pi.fire("agent_end", { messages: [] })
+
+    assert.match(await treeOf(pi), /Answer: done/)
+  })
+
   it("reads the session id out of a session file path", () => {
     const file = "2026-12-22T10-00-00-000Z_0199-abc.jsonl"
     assert.equal(sessionIDFromFile(`/home/u/.pi/agent/sessions/p/${file}`), "0199-abc")

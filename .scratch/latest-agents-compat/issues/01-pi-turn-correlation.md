@@ -8,6 +8,7 @@ Status: resolved
 
 - [x] Text and tools stay in the turn that produced them
 - [x] A run resumed after `agent_end` continues the same unit instead of opening `(unknown request)`
-- [x] Runs without a human request (Pi custom message, omp revive) do not open a unit
+- [x] Runs without a human request (Pi custom message, omp revive) do not open a unit when there is one to continue
+- [x] A late `agent_end` from a replaced omp loop does not cut off the running turn
 - [x] The parent id is read from `<timestamp>_<id>.jsonl` with either path separator
 - [x] The adapter typechecks against Pi's own types

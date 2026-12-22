@@ -22,11 +22,7 @@ function isTaskPayload(text: string): boolean {
 
 // Oh-my-pi delegation tools — treated as subtask launches (analog of OpenCode `task`)
 // Generic `task` is what the omp harness emits for delegates; map it too.
-const SUBTASK_TOOLS: Record<string, true> = {
-  oh_my_pi_delegate_task: true,
-  oh_my_pi_subagent: true,
-  task: true,
-}
+export const SUBTASK_TOOLS: ReadonlySet<string> = new Set(["oh_my_pi_delegate_task", "oh_my_pi_subagent", "task"])
 
 interface TurnState {
   /** Position within the unit. */
@@ -106,13 +102,25 @@ export class PiFlowStore {
     if (this.openUnit) return this.openUnit
     const last = this.units.at(-1)
     if (!last) {
-      return this.startUnit("unit-0", "(unknown request)")
-    }
-    if (last.steps.at(-1)?.type === "answer") {
-      last.steps.pop()
+      return this.startUnit(`unit-${this.sessionID}`, "(unknown request)")
     }
     this.openUnit = last
     return last
+  }
+
+  /**
+   * The turn that text and tools belong to. Hosts may deliver them after the
+   * turn was closed as an empty harness tick; it was not empty, so undo that.
+   */
+  private currentTurn(): TurnState {
+    const turn = this.ensureOpenUnit().turns.at(-1) ?? this.startTurn()
+    if (turn.modelCall.type === "orchestration") {
+      turn.modelCall.type = "model-call"
+      turn.modelCall.label = "Model call"
+      turn.modelCall.content = ""
+      turn.modelCall.children = [turn.modelReply]
+    }
+    return turn
   }
 
   /**
@@ -136,7 +144,7 @@ export class PiFlowStore {
 
   appendAssistantText(delta: string, reasoningDelta?: string): void {
     if (!this.openUnit) return
-    const turn = this.openUnit.turns.at(-1) ?? this.startTurn()
+    const turn = this.currentTurn()
     // Filter on the accumulated text, not on the individual delta: streaming
     // splits the payload JSON across deltas, so no single delta is decisive.
     if (delta) {
@@ -179,8 +187,8 @@ export class PiFlowStore {
   onToolCall(toolCallId: string, toolName: string, input?: Record<string, unknown>): StepNode {
     let node = this.toolNodes.get(toolCallId)
     if (node) return node
-    const turn = this.ensureOpenUnit().turns.at(-1) ?? this.startTurn()
-    const isSubtask = SUBTASK_TOOLS[toolName] === true
+    const turn = this.currentTurn()
+    const isSubtask = SUBTASK_TOOLS.has(toolName)
     let label = isSubtask ? `Sub-agent: ${toolName}` : `Tool: ${toolName}`
     let content = ""
     if (isSubtask && input) {
@@ -256,6 +264,8 @@ export class PiFlowStore {
       this.finishTurn()
       const answer = makeAnswer(unit.id, visibleText(last))
       if (answer) {
+        // A resumed unit keeps its earlier answer unless the new run gave one.
+        unit.steps = unit.steps.filter((step) => step.type !== "answer")
         unit.steps.push(answer)
       }
     }

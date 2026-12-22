@@ -38,7 +38,7 @@ src/
 * `tool_call` → `ToolCall` (pending→running); `tool_result`/`tool_execution_end` → `ToolResult`/`completed|failed`
 * `oh_my_pi_delegate_task` / `oh_my_pi_subagent` → `ToolCall{subtask:true}` (the analogue of `tool==="task"` in OpenCode), with `SessionTracker`-like grafting when oh-my-pi forks the session (`session_start{reason:"fork"}` + `previousSessionFile`)
 * `turn_end` → `completed` for ModelCall/Reply
-* `agent_end` / `agent_settled` → closes the Unit + an `Answer` node
+* `agent_end` / `agent_settled` → closes the Unit + an `Answer` node; a later turn without a new request reopens it (refined 2026-12: runs resume after `agent_end`)
 * `todo.updated` does not exist in Pi → `Plan` stays empty (possible future: listen to a custom `oh_my_pi` todo tool or the `.oh-my-pi/boulder-state` file — out of scope for the MVP)
 
 **Distribution:**

@@ -213,4 +213,15 @@ describe("PiFlowStore", () => {
     const ids = s.tree().units.map((unit) => unit.steps[0]!.id)
     assert.equal(new Set(ids).size, 2)
   })
+
+  it("restores a turn closed as empty when its text arrives late", () => {
+    const s = store()
+    s.startUnit("u1", "x")
+    s.startTurn()
+    s.finishTurn()
+    s.appendAssistantText("late")
+    const call = s.tree().units[0]!.steps[0]!
+    assert.equal(call.type, "model-call")
+    assert.equal(call.children[0]!.content, "late")
+  })
 })

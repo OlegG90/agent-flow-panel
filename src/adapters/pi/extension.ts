@@ -1,13 +1,11 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent"
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { Type } from "typebox"
 import { renderTree } from "../../flow/render.ts"
 import { createPanelServer } from "../../server/panel-server.ts"
 import { openInBrowser } from "../../server/open-browser.ts"
+import { SUBTASK_TOOLS } from "./pi-reducer.ts"
 import { PiSessionTracker } from "./pi-session-tracker.ts"
 import { VERSION } from "../../version.ts"
-
-/** Tools that hand work to a sub-agent; their outcome may only arrive via `tool_execution_end`. */
-const DELEGATE_TOOLS = new Set(["oh_my_pi_delegate_task", "oh_my_pi_subagent", "task"])
 
 /** Session files are named `<timestamp>_<session-id>.jsonl`; the host may use either path separator. */
 export function sessionIDFromFile(file: string): string {
@@ -35,6 +33,11 @@ export default function piExtension(pi: ExtensionAPI): void {
   tracker.onUpdate(() => panelServer.publish())
 
   let lastActiveSessionID: string | undefined
+
+  function activeSession(ctx: ExtensionContext): string {
+    lastActiveSessionID = ctx.sessionManager.getSessionId() ?? "default"
+    return lastActiveSessionID
+  }
 
   async function openPanel(sessionID: string, reset: boolean): Promise<string> {
     if (reset) tracker.reset()
@@ -71,9 +74,8 @@ export default function piExtension(pi: ExtensionAPI): void {
   })
 
   pi.on("before_agent_start", async (event, ctx) => {
-    const sid = ctx.sessionManager.getSessionId() ?? "default"
+    const sid = activeSession(ctx)
     tracker.setActiveSession(sid)
-    lastActiveSessionID = sid
     // Not every run answers a new request: Pi also starts one for an extension's
     // custom message, and omp for a revived sub-agent. Those continue the last unit.
     if (!("prompt" in event) || ("reason" in event && event.reason === "revive")) return
@@ -81,13 +83,12 @@ export default function piExtension(pi: ExtensionAPI): void {
   })
 
   pi.on("turn_start", async (_event, ctx) => {
-    const sid = ctx.sessionManager.getSessionId() ?? "default"
+    const sid = activeSession(ctx)
     tracker.dispatchBySession(sid, (store) => store.startTurn())
   })
 
   pi.on("message_update", async (event, ctx) => {
-    const sid = ctx.sessionManager.getSessionId() ?? "default"
-    lastActiveSessionID = sid
+    const sid = activeSession(ctx)
     if (event.message.role !== "assistant") return
     // Only real streaming deltas count. `message.content` is not a fallback:
     // under oh-my-pi it contains task JSON ({"i":...}) and creates phantom text.
@@ -100,17 +101,15 @@ export default function piExtension(pi: ExtensionAPI): void {
   })
 
   pi.on("tool_call", async (event, ctx) => {
-    const sid = ctx.sessionManager.getSessionId() ?? "default"
-    lastActiveSessionID = sid
+    const sid = activeSession(ctx)
     tracker.dispatchBySession(sid, (store) => {
       store.onToolCall(event.toolCallId, event.toolName, event.input as Record<string, unknown>)
     })
   })
 
   pi.on("tool_result", async (event, ctx) => {
-    const sid = ctx.sessionManager.getSessionId() ?? "default"
-    lastActiveSessionID = sid
-    const content = textOf(event.content) || event.content
+    const sid = activeSession(ctx)
+    const content = textOf(event.content ?? []) || event.content
     tracker.dispatchBySession(sid, (store) => {
       store.onToolResult(event.toolCallId, event.toolName, content, event.isError)
     })
@@ -118,36 +117,35 @@ export default function piExtension(pi: ExtensionAPI): void {
 
   // Mirrors tool_result but fires even for forked delegates.
   pi.on("tool_execution_end", async (event, ctx) => {
-    if (!DELEGATE_TOOLS.has(event.toolName)) return
-    const sid = ctx.sessionManager.getSessionId() ?? "default"
+    if (!SUBTASK_TOOLS.has(event.toolName)) return
+    const sid = activeSession(ctx)
     tracker.dispatchBySession(sid, (store) => {
       store.onToolResult(event.toolCallId, event.toolName, event.result ?? "", event.isError)
     })
   })
 
   pi.on("tool_execution_start", async (event, ctx) => {
-    const sid = ctx.sessionManager.getSessionId() ?? "default"
-    lastActiveSessionID = sid
+    const sid = activeSession(ctx)
     tracker.dispatchBySession(sid, (store) => store.markToolRunning(event.toolCallId))
   })
 
   pi.on("turn_end", async (_event, ctx) => {
-    const sid = ctx.sessionManager.getSessionId() ?? "default"
-    lastActiveSessionID = sid
+    const sid = activeSession(ctx)
     tracker.dispatchBySession(sid, (store) => store.finishTurn())
   })
 
   // A run can go on after `agent_end` (retry, compaction, queued or background
   // work); the store reopens the unit when the next turn starts.
-  pi.on("agent_end", async (_event, ctx) => {
-    const sid = ctx.sessionManager.getSessionId() ?? "default"
-    lastActiveSessionID = sid
+  pi.on("agent_end", async (event, ctx) => {
+    // omp announces a loop its own next loop replaces, and may do so after that
+    // loop has started; closing then would cut off a turn that is running.
+    if ("willContinue" in event && event.willContinue && !("awaitingAsyncWork" in event && event.awaitingAsyncWork)) return
+    const sid = activeSession(ctx)
     tracker.dispatchBySession(sid, (store) => store.closeOpenUnit())
   })
 
   pi.on("agent_settled", async (_event, ctx) => {
-    const sid = ctx.sessionManager.getSessionId() ?? "default"
-    lastActiveSessionID = sid
+    const sid = activeSession(ctx)
     tracker.dispatchBySession(sid, (store) => store.closeOpenUnit())
   })
 
@@ -163,7 +161,7 @@ export default function piExtension(pi: ExtensionAPI): void {
   pi.registerCommand("flow", {
     description: "Open the Agent Flow panel (keep history)",
     handler: async (_args: string, ctx) => {
-      const sid = ctx.sessionManager.getSessionId() ?? "default"
+      const sid = activeSession(ctx)
       const url = await openPanel(sid, false)
       ctx.ui.notify(`Agent Flow panel: ${url}`, "info")
     },
@@ -173,7 +171,7 @@ export default function piExtension(pi: ExtensionAPI): void {
   pi.registerCommand("flaw", {
     description: "Open the Agent Flow panel (keep history) — alias for /flow",
     handler: async (_args: string, ctx) => {
-      const sid = ctx.sessionManager.getSessionId() ?? "default"
+      const sid = activeSession(ctx)
       const url = await openPanel(sid, false)
       ctx.ui.notify(`Agent Flow panel: ${url}`, "info")
     },
@@ -182,7 +180,7 @@ export default function piExtension(pi: ExtensionAPI): void {
   pi.registerCommand("flow-reset", {
     description: "Open the Agent Flow panel from scratch",
     handler: async (_args: string, ctx) => {
-      const sid = ctx.sessionManager.getSessionId() ?? "default"
+      const sid = activeSession(ctx)
       const url = await openPanel(sid, true)
       ctx.ui.notify(`Agent Flow panel (reset): ${url}`, "info")
     },
@@ -191,7 +189,7 @@ export default function piExtension(pi: ExtensionAPI): void {
   pi.registerCommand("flaw-reset", {
     description: "Open the Agent Flow panel from scratch — alias for /flow-reset",
     handler: async (_args: string, ctx) => {
-      const sid = ctx.sessionManager.getSessionId() ?? "default"
+      const sid = activeSession(ctx)
       const url = await openPanel(sid, true)
       ctx.ui.notify(`Agent Flow panel (reset): ${url}`, "info")
     },
@@ -204,7 +202,7 @@ export default function piExtension(pi: ExtensionAPI): void {
   pi.registerCommand("flow-tree", {
     description: "Show the Agent Flow step tree for this session",
     handler: async (_args: string, ctx) => {
-      const sid = ctx.sessionManager.getSessionId() ?? "default"
+      const sid = activeSession(ctx)
       // A command handler returns void, so the tree reaches the transcript as
       // a custom message. It stays out of a turn: this is a display, not a
       // question for the model.
@@ -221,7 +219,7 @@ export default function piExtension(pi: ExtensionAPI): void {
     description: "Open the Agent Flow panel in the default browser, starting fresh from this moment.",
     parameters: Type.Object({}),
     async execute(_toolCallId: string, _params: unknown, _signal: AbortSignal, _onUpdate: unknown, ctx) {
-      const sid = ctx.sessionManager.getSessionId() ?? "default"
+      const sid = activeSession(ctx)
       const url = await openPanel(sid, true)
       return { content: [{ type: "text", text: `Opened ${url}` }], details: { url } }
     },
@@ -233,7 +231,7 @@ export default function piExtension(pi: ExtensionAPI): void {
     description: "Open the Agent Flow panel in the default browser, keeping the current view.",
     parameters: Type.Object({}),
     async execute(_toolCallId: string, _params: unknown, _signal: AbortSignal, _onUpdate: unknown, ctx) {
-      const sid = ctx.sessionManager.getSessionId() ?? "default"
+      const sid = activeSession(ctx)
       const url = await openPanel(sid, false)
       return { content: [{ type: "text", text: `Opened ${url}` }], details: { url } }
     },
@@ -245,7 +243,7 @@ export default function piExtension(pi: ExtensionAPI): void {
     description: "Show the Agent Flow step tree for this session as text.",
     parameters: Type.Object({}),
     async execute(_toolCallId: string, _params: unknown, _signal: AbortSignal, _onUpdate: unknown, ctx) {
-      const sid = ctx.sessionManager.getSessionId() ?? "default"
+      const sid = activeSession(ctx)
       return { content: [{ type: "text", text: treeText(sid) }], details: {} }
     },
   })
