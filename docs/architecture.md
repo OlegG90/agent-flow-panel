@@ -45,7 +45,7 @@ OpenCode 2.x no longer emits V1 events; `setup()` subscribes to the V2 public st
 - `Unit` opens when a `user` inbox item is **delivered** (`session.inbox.enqueued` carries the text, `session.inbox.cancelled` drops it) and closes on `session.execution.succeeded|failed|interrupted`; failed/interrupted mark every still-running step `failed`. A delivered `synthetic` item (a background sub-agent's completion notice) reopens the last unit instead of starting a new one.
 - `TurnState` per `assistantMessageID` on `session.step.started` → `step.ended|failed` (tokens, cost, error). `text`/`reasoning` blocks stream via `*.delta` and are replaced by `*.ended`; both kinds share one `ordinal` sequence.
 - `session.tool.input.started{name}` → `called{input}` → `success{content}|failed{error}`. `subagent` becomes a `subtask:true` launch node labelled from `input.agent`/`description`; `tool.progress`/`success` `metadata.sessionID` sets its `childSessionID`, so the child is grafted by id even when `session.created` arrives out of order or not at all. A follow-up (`input.sessionID`) is a plain node: its child is already grafted under the original launch. A background run (`success.metadata.status === "running"`) stays running until the child session's own `execution.*`, which `V2SessionTracker` forwards to the parent store (`childFinished`).
-- `Plan` from `todowrite` input (only registered when OpenCode's `experimental.todo` is on).
+- `Plan` from `todowrite` input (only registered when OpenCode's `todo` flag is on: `experimental.todo` or, in newer versions, `OPENCODE_FLAGS=todo`).
 
 ### Claude Code (`adapters/claude/`)
 

@@ -15,7 +15,20 @@
 
 After changes — **restart OpenCode** (config is not hot-reloaded). The plugin provides tools `flow_panel` / `flow_open` / `flow_tree`.
 
-The same entries work on OpenCode 1.x and 2.x: the plugin's default export carries both the V1 `server()` and the V2 `setup()`. Verified on 2.2.3 with the global config pointing at the project folder (`"plugin": ["file:///C:/absolute/path/agent-flow-panel"]`, resolved through `package.json` `exports`). On 2.x the Plan panel fills only when OpenCode's `experimental.todo` is enabled, since the `todowrite` tool is not registered otherwise.
+The same entries work on OpenCode 1.x and 2.x: the plugin's default export carries both the V1 `server()` and the V2 `setup()`. Verified on 2.2.3 with the global config pointing at the project folder (`"plugin": ["file:///C:/absolute/path/agent-flow-panel"]`, resolved through `package.json` `exports`).
+
+On 2.x the Plan panel stays empty until you turn on OpenCode's `todowrite` tool, which is off by default:
+
+```json
+{
+  "experimental": { "todo": true }
+}
+```
+
+Newer 2.x versions (checked in the 2.6.7 source) also accept the environment variable `OPENCODE_FLAGS=todo`, which overrides the config. Two things to watch for:
+
+- `OPENCODE_FLAGS=all` and `experimental.all_flags` do **not** turn it on; `todo` has to be named.
+- A project config with its own `experimental` block replaces the global one, so repeat `"todo": true` there.
 
 ## Claude Code
 
