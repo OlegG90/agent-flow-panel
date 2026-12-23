@@ -2,7 +2,7 @@
 
 ## Status
 
-A **TypeScript plugin** that visualizes an agent's work as a live flowchart panel, running on **OpenCode**, **Claude Code**, **Pi** and **oh-my-pi / omp** from one codebase. Released as `v0.2.0`. Domain model: `CONTEXT.md`. Design decisions: `docs/adr/`. Architecture: `docs/architecture.md`.
+A **TypeScript plugin** that visualizes an agent's work as a live flowchart panel, running on **OpenCode**, **Claude Code**, **Pi** and **oh-my-pi / omp** from one codebase. Current version: `src/version.ts`; releases are tagged from `main`. Domain model: `CONTEXT.md`. Design decisions: `docs/adr/`. Architecture: `docs/architecture.md`.
 
 ## Working here
 

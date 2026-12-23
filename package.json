@@ -1,6 +1,6 @@
 {
   "name": "opencode-flow-panel",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
   "description": "OpenCode plugin that visualizes an agent's work as a live flowchart panel (OpenCode + Pi / oh-my-pi)",
   "type": "module",
@@ -28,7 +28,7 @@
     "build:opencode": "esbuild src/server.ts --bundle --platform=node --format=esm --outfile=dist/opencode/server.js",
     "build:pi": "esbuild src/extension.ts --bundle --platform=node --format=esm --outfile=dist/pi/extension.js --external:@earendil-works/* --external:@oh-my-pi/* --external:typebox",
     "build:claude": "esbuild src/mcp.ts --bundle --platform=node --format=esm --outfile=dist/claude/mcp.js",
-    "build:standalone": "esbuild src/standalone/cli.ts --bundle --platform=node --format=esm --outfile=dist/standalone/cli.js --banner:js=\"#!/usr/bin/env node\"",
+    "build:standalone": "esbuild src/standalone/cli.ts --bundle --platform=node --format=esm --outfile=dist/standalone/cli.js",
     "flow-panel": "node src/standalone/cli.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint .",
