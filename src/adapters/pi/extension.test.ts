@@ -64,8 +64,8 @@ describe("pi extension commands", () => {
 
   it("puts the tree in the transcript without starting a turn", async () => {
     const pi = harness()
-    await pi.fire("before_agent_start", { prompt: "Compare the pricing pages" })
     await pi.fire("turn_start", { turnIndex: 0 })
+    await pi.fire("message_start", { message: user("Compare the pricing pages") })
     await pi.fire("message_update", {
       message: { role: "assistant" },
       assistantMessageEvent: { type: "text_delta", delta: "Fetching both pages." },
@@ -87,9 +87,27 @@ describe("pi extension commands", () => {
   })
 })
 
-/** One turn exactly as Pi and omp emit it: only `turn_start`/`turn_end` carry `turnIndex`. */
-async function turn(pi: Harness, turnIndex: number, text: string, toolCallId?: string): Promise<void> {
+function user(text: string, extra: Record<string, unknown> = {}): Record<string, unknown> {
+  return { role: "user", content: [{ type: "text", text }], timestamp: 0, ...extra }
+}
+
+interface TurnOptions {
+  toolCallId?: string
+  /** Messages delivered to the model in this turn. */
+  messages?: Array<Record<string, unknown>>
+}
+
+/** One turn exactly as Pi emits it: messages follow `turn_start`, and only `turn_start`/`turn_end` carry `turnIndex`. */
+async function turn(
+  pi: Harness,
+  turnIndex: number,
+  text: string,
+  { toolCallId, messages = [] }: TurnOptions = {},
+): Promise<void> {
   await pi.fire("turn_start", { type: "turn_start", turnIndex, timestamp: 0 })
+  for (const message of messages) {
+    await pi.fire("message_start", { type: "message_start", message })
+  }
   await pi.fire("message_update", {
     type: "message_update",
     message: { role: "assistant", content: [] },
@@ -120,9 +138,8 @@ function count(text: string, pattern: RegExp): number {
 describe("pi extension events", () => {
   it("keeps the text and tools of each turn in that turn", async () => {
     const pi = harness()
-    await pi.fire("before_agent_start", { messageType: "user", prompt: "Do it" })
-    await turn(pi, 0, "first", "c0")
-    await turn(pi, 1, "second", "c1")
+    await turn(pi, 0, "first", { toolCallId: "c0", messages: [user("Do it")] })
+    await turn(pi, 1, "second", { toolCallId: "c1" })
     await turn(pi, 2, "third")
     await pi.fire("agent_end", { messages: [] })
     await pi.fire("agent_settled", { aborted: false })
@@ -136,8 +153,7 @@ describe("pi extension events", () => {
 
   it("continues the same request when the run resumes after agent_end", async () => {
     const pi = harness()
-    await pi.fire("before_agent_start", { messageType: "user", prompt: "Do it" })
-    await turn(pi, 0, "before retry")
+    await turn(pi, 0, "before retry", { messages: [user("Do it")] })
     await pi.fire("agent_end", { messages: [], willContinue: true })
     // The host restarts turnIndex at 0 for the continuation.
     await turn(pi, 0, "after retry")
@@ -150,17 +166,76 @@ describe("pi extension events", () => {
     assert.match(tree, /Answer: after retry/)
   })
 
-  for (const [name, event] of [
-    ["Pi custom message", { messageType: "custom", message: { customType: "x", content: "wake" } }],
-    ["omp revive", { reason: "revive", prompt: "" }],
+  it("opens a request for a message queued while the agent works", async () => {
+    const pi = harness()
+    await turn(pi, 0, "looking", { toolCallId: "c0", messages: [user("Do it")] })
+    await turn(pi, 1, "both done", { messages: [user("Also this")] })
+    await pi.fire("agent_end", { messages: [] })
+
+    const tree = await treeOf(pi)
+    assert.equal(count(tree, /Unit of Work/g), 2)
+    assert.equal(count(tree, /Model call/g), 2)
+    assert.doesNotMatch(tree, /Harness|unknown request/)
+    assert.match(tree, /Do it[\s\S]*looking[\s\S]*Also this[\s\S]*both done/)
+  })
+
+  it("opens one request when omp announces the message before the turn", async () => {
+    const pi = harness()
+    await pi.fire("before_agent_start", { reason: "prompt", prompt: "Do it" })
+    await pi.fire("message_start", { message: user("Do it", { attribution: "user" }) })
+    await turn(pi, 0, "done")
+    await pi.fire("agent_end", { messages: [] })
+
+    const tree = await treeOf(pi)
+    assert.equal(count(tree, /Unit of Work/g), 1)
+    assert.match(tree, /Answer: done/)
+  })
+
+  it("shows an omp skill the way it was typed, not its body", async () => {
+    const pi = harness()
+    const skill = {
+      role: "custom",
+      customType: "skill-prompt",
+      display: true,
+      attribution: "user",
+      content: "Long skill body",
+    }
+    const notice = { ...skill, customType: "x-notice", display: false, content: "hidden notice" }
+    await turn(pi, 0, "a", { messages: [{ ...skill, details: { name: "review", args: "main" } }, notice] })
+    await turn(pi, 0, "b", { messages: [{ ...skill, details: { name: "x", prompt: "please /skill:x now" } }] })
+
+    const tree = await treeOf(pi)
+    assert.match(tree, /\/skill:review main[\s\S]*please \/skill:x now/)
+    assert.doesNotMatch(tree, /Long skill body|hidden notice/)
+  })
+
+  it("takes an agent's message as the request only when it opens the session", async () => {
+    const pi = harness()
+    await turn(pi, 0, "on it", { messages: [user("Sub-agent task", { attribution: "agent" })] })
+    await turn(pi, 1, "done", { messages: [user("Budget is low", { attribution: "agent" })] })
+    await pi.fire("agent_end", { messages: [] })
+
+    const tree = await treeOf(pi)
+    assert.equal(count(tree, /Unit of Work/g), 1)
+    assert.match(tree, /Sub-agent task/)
+    assert.doesNotMatch(tree, /unknown request|Budget is low/)
+  })
+
+  for (const [name, event, message] of [
+    ["Pi custom message", { messageType: "custom" }, { role: "custom", customType: "x", content: "wake" }],
+    ["omp revive", { reason: "revive", prompt: "" }, undefined],
+    [
+      "omp auto-continue",
+      { reason: "prompt", prompt: "Continue" },
+      { role: "developer", content: "Continue", attribution: "agent", synthetic: true },
+    ],
   ] as const) {
     it(`does not open a request for a run nobody asked for: ${name}`, async () => {
       const pi = harness()
-      await pi.fire("before_agent_start", { messageType: "user", prompt: "Do it" })
-      await turn(pi, 0, "done")
+      await turn(pi, 0, "done", { messages: [user("Do it")] })
       await pi.fire("agent_end", { messages: [] })
       await pi.fire("before_agent_start", event)
-      await turn(pi, 0, "woken up")
+      await turn(pi, 0, "woken up", { messages: message ? [message] : [] })
       await pi.fire("agent_end", { messages: [] })
 
       const tree = await treeOf(pi)
@@ -171,8 +246,8 @@ describe("pi extension events", () => {
 
   it("keeps a running turn when omp reports the replaced loop late", async () => {
     const pi = harness()
-    await pi.fire("before_agent_start", { reason: "prompt", prompt: "Do it" })
     await pi.fire("turn_start", { turnIndex: 0 })
+    await pi.fire("message_start", { message: user("Do it") })
     await pi.fire("agent_end", { messages: [], willContinue: true })
     await pi.fire("message_update", {
       message: { role: "assistant", content: [] },
@@ -188,8 +263,7 @@ describe("pi extension events", () => {
 
   it("keeps the earlier answer when a resumed run says nothing", async () => {
     const pi = harness()
-    await pi.fire("before_agent_start", { messageType: "user", prompt: "Do it" })
-    await turn(pi, 0, "done")
+    await turn(pi, 0, "done", { messages: [user("Do it")] })
     await pi.fire("agent_end", { messages: [] })
     await pi.fire("turn_start", { turnIndex: 0 })
     await pi.fire("turn_end", { turnIndex: 0 })

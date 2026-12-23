@@ -8,7 +8,7 @@ The plugin observes agent work and renders it as a **live flowchart** in the bro
 
 | Type | Meaning | When it appears | Avoid |
 |---|---|---|---|
-| **UserRequest** | Human message that starts a `Unit of Work` | `message.updated{role:user}` / `before_agent_start{prompt}` | `request` alone |
+| **UserRequest** | Human message that starts a `Unit of Work` | `message.updated{role:user}` / `message_start{role:user}` | `request` alone |
 | **ModelCall** | A single LLM invocation | `step-start` / `turn_start` | `model request` |
 | **ModelReply** | Raw response to `ModelCall`, including `reasoning` | `reasoning` delta + `text` delta | `reasoning` as a separate node |
 | **ToolCall** | One invocation of one tool. Sub-agent launch is also `ToolCall{subtask:true}`: `task` in OpenCode, `Agent` (older: `Task`) in Claude Code, `oh_my_pi_delegate_task`/`oh_my_pi_subagent` in omp | `tool` part `pending→running` / `tool_call` / `tool_use` block | `tool launch` as a single aggregate |

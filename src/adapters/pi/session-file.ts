@@ -4,7 +4,7 @@ import { makeAnswer, makeNode } from "../../flow/nodes.ts"
 /**
  * Pi / oh-my-pi on-disk session persistence (`sessions/*.jsonl`).
  *
- * This is NOT the live extension event stream (`before_agent_start`,
+ * This is NOT the live extension event stream (`message_start`,
  * `turn_start`, `message_update`, …): the file stores the conversation as
  * `message{role:user|assistant|toolResult}` records chained by `parentId`,
  * plus `custom{tool_execution_start|session_exit}` markers. Header records
