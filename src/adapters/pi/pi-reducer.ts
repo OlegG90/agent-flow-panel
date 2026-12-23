@@ -273,6 +273,10 @@ export class PiFlowStore {
     }
   }
 
+  isToolRunning(toolCallId: string): boolean {
+    return this.toolNodes.get(toolCallId)?.state === "running"
+  }
+
   // Update running state explicitly (tool_execution_start)
   markToolRunning(toolCallId: string): void {
     const node = this.toolNodes.get(toolCallId)

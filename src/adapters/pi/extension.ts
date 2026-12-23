@@ -31,7 +31,9 @@ function requestOf(message: object): { text: string; isHuman: boolean } | undefi
     synthetic?: boolean
   }
   const isUserCustom = role === "custom" && attribution === "user" && display
-  if (role !== "user" && !isUserCustom) return undefined
+  // omp starts some runs itself, e.g. to execute an approved plan in a new session.
+  const isHostPrompt = role === "developer" && synthetic
+  if (role !== "user" && !isUserCustom && !isHostPrompt) return undefined
   const isHuman = attribution !== "agent" && !synthetic
   if (customType === "skill-prompt" && (details?.prompt || details?.name)) {
     // The content is the skill's whole body; show what was typed instead.
@@ -145,11 +147,15 @@ export default function piExtension(pi: ExtensionAPI): void {
     })
   })
 
-  // Mirrors tool_result but fires even for forked delegates.
+  // Mirrors tool_result but fires even for forked delegates, and for a tool that
+  // was blocked or aborted before it ran, which gets no tool_result at all.
   pi.on("tool_execution_end", async (event, ctx) => {
-    if (!SUBTASK_TOOLS.has(event.toolName)) return
+    const isSubtask = SUBTASK_TOOLS.has(event.toolName)
+    const result = isSubtask ? event.result : textOf(event.result?.content) || event.result
     dispatch(ctx, (store) => {
-      store.onToolResult(event.toolCallId, event.toolName, event.result ?? "", event.isError)
+      if (isSubtask || store.isToolRunning(event.toolCallId)) {
+        store.onToolResult(event.toolCallId, event.toolName, result ?? "", event.isError)
+      }
     })
   })
 

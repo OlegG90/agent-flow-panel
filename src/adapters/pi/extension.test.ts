@@ -221,6 +221,36 @@ describe("pi extension events", () => {
     assert.doesNotMatch(tree, /unknown request|Budget is low/)
   })
 
+  it("shows the prompt omp opens a new session with", async () => {
+    const pi = harness()
+    const plan = { role: "developer", content: "Execute the plan", attribution: "agent", synthetic: true }
+    await turn(pi, 0, "done", { messages: [plan] })
+    await pi.fire("agent_end", { messages: [] })
+
+    const tree = await treeOf(pi)
+    assert.match(tree, /User request: Execute the plan/)
+    assert.doesNotMatch(tree, /unknown request/)
+  })
+
+  it("fails a blocked tool and keeps a later call that reuses its id", async () => {
+    const pi = harness()
+    await pi.fire("turn_start", { turnIndex: 0 })
+    await pi.fire("message_start", { message: user("First") })
+    await pi.fire("tool_call", { toolCallId: "wait:0", toolName: "bash", input: {} })
+    await pi.fire("tool_execution_end", {
+      toolCallId: "wait:0",
+      toolName: "bash",
+      result: { content: [{ type: "text", text: "blocked by policy" }], details: {} },
+      isError: true,
+    })
+    await pi.fire("turn_end", { turnIndex: 0 })
+    await pi.fire("agent_end", { messages: [] })
+    await turn(pi, 0, "ok", { toolCallId: "wait:0", messages: [user("Second")] })
+
+    const tree = await treeOf(pi)
+    assert.match(tree, /First[\s\S]*\[failed\] Tool: bash.*blocked by policy[\s\S]*Second[\s\S]*output of wait:0/)
+  })
+
   for (const [name, event, message] of [
     ["Pi custom message", { messageType: "custom" }, { role: "custom", customType: "x", content: "wake" }],
     ["omp revive", { reason: "revive", prompt: "" }, undefined],
