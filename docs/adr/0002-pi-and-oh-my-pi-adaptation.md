@@ -32,7 +32,7 @@ src/
 
 **The Pi adapter** — a new `PiFlowStore` implementation:
 
-* `before_agent_start` → `UserRequest` + opens a `UnitOfWork`
+* `message_start` (user) → `UserRequest` + opens a `UnitOfWork` (refined 2026-12: `before_agent_start` misses messages queued mid-run)
 * `turn_start` → `ModelCall`/`ModelReply` (running)
 * `message_update` (assistant streaming) → appends to `ModelReply.content/reasoning`
 * `tool_call` → `ToolCall` (pending→running); `tool_result`/`tool_execution_end` → `ToolResult`/`completed|failed`

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto"
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent"
 import { Type } from "typebox"
 import { renderTree } from "../../flow/render.ts"
@@ -12,6 +13,33 @@ import { VERSION } from "../../version.ts"
 export function sessionIDFromFile(file: string): string {
   const base = file.split(/[\\/]/).pop() ?? file
   return base.replace(/\.jsonl$/i, "").replace(/^[^_]*_/, "")
+}
+
+/**
+ * What a message asks for; `undefined` when it is not a request. `attribution`
+ * is omp's: "agent" marks a message an agent or the harness wrote, and a visible
+ * custom message by "user" is a skill or a request passed on from a side chat.
+ */
+function requestOf(message: object): { text: string; isHuman: boolean } | undefined {
+  const { role, content, attribution, display, customType, details, synthetic } = message as {
+    role?: string
+    content?: unknown
+    attribution?: string
+    display?: boolean
+    customType?: string
+    details?: { prompt?: string; name?: string; args?: string }
+    synthetic?: boolean
+  }
+  const isUserCustom = role === "custom" && attribution === "user" && display
+  // omp starts some runs itself, e.g. to execute an approved plan in a new session.
+  const isHostPrompt = role === "developer" && synthetic
+  if (role !== "user" && !isUserCustom && !isHostPrompt) return undefined
+  const isHuman = attribution !== "agent" && !synthetic
+  if (customType === "skill-prompt" && (details?.prompt || details?.name)) {
+    // The content is the skill's whole body; show what was typed instead.
+    return { text: details.prompt || `/skill:${details.name} ${details.args ?? ""}`.trim(), isHuman }
+  }
+  return { text: (typeof content === "string" ? content : textOf(content)) || "[image]", isHuman }
 }
 
 export default function piExtension(pi: ExtensionAPI): void {
@@ -71,13 +99,21 @@ export default function piExtension(pi: ExtensionAPI): void {
     }
   })
 
-  pi.on("before_agent_start", async (event, ctx) => {
-    const sid = activeSession(ctx)
-    tracker.setActiveSession(sid)
-    // Not every run answers a new request: Pi also starts one for an extension's
-    // custom message, and omp for a revived sub-agent. Those continue the last unit.
-    if (!("prompt" in event) || ("reason" in event && event.reason === "revive")) return
-    tracker.dispatchBySession(sid, (store) => store.startUnit(`pi-${Date.now()}`, event.prompt))
+  pi.on("before_agent_start", async (_event, ctx) => {
+    tracker.setActiveSession(activeSession(ctx))
+  })
+
+  // Requests are read here and not from `before_agent_start`: Pi skips that event
+  // for a message queued mid-run, and omp also fires it for prompts of its own.
+  pi.on("message_start", async (event, ctx) => {
+    const request = requestOf(event.message)
+    if (!request) return
+    dispatch(ctx, (store) => {
+      // An agent's message is the request only where it opens the session, as in a sub-agent.
+      if (request.isHuman || !store.hasRequest()) {
+        store.startUnit(`pi-${randomUUID()}`, request.text)
+      }
+    })
   })
 
   pi.on("turn_start", async (_event, ctx) => {
@@ -111,11 +147,15 @@ export default function piExtension(pi: ExtensionAPI): void {
     })
   })
 
-  // Mirrors tool_result but fires even for forked delegates.
+  // Mirrors tool_result but fires even for forked delegates, and for a tool that
+  // was blocked or aborted before it ran, which gets no tool_result at all.
   pi.on("tool_execution_end", async (event, ctx) => {
-    if (!SUBTASK_TOOLS.has(event.toolName)) return
+    const isSubtask = SUBTASK_TOOLS.has(event.toolName)
+    const result = isSubtask ? event.result : textOf(event.result?.content) || event.result
     dispatch(ctx, (store) => {
-      store.onToolResult(event.toolCallId, event.toolName, event.result ?? "", event.isError)
+      if (isSubtask || store.isToolRunning(event.toolCallId)) {
+        store.onToolResult(event.toolCallId, event.toolName, result ?? "", event.isError)
+      }
     })
   })
 

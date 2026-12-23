@@ -47,6 +47,16 @@ interface UnitState {
   turns: TurnState[]
   /** Set when the unit closes; a resumed run that says nothing keeps the earlier one. */
   answer: StepNode | undefined
+  /** Opened by a turn that no request preceded. */
+  isPlaceholder?: boolean
+}
+
+function isEmptyTurn(turn: TurnState): boolean {
+  return (
+    turn.modelReply.children.length === 0 &&
+    visibleText(turn).trim().length === 0 &&
+    visibleReasoning(turn).trim().length === 0
+  )
 }
 
 /**
@@ -55,11 +65,7 @@ interface UnitState {
  * explains itself. Derived on read, so content that arrives late needs no undo.
  */
 function turnNode(turn: TurnState, index: number): StepNode {
-  const isEmpty =
-    turn.modelReply.children.length === 0 &&
-    visibleText(turn).trim().length === 0 &&
-    visibleReasoning(turn).trim().length === 0
-  if (turn.modelCall.state === "running" || !isEmpty) {
+  if (turn.modelCall.state === "running" || !isEmptyTurn(turn)) {
     return structuredClone(turn.modelCall)
   }
   return {
@@ -103,31 +109,54 @@ export class PiFlowStore {
     }
   }
 
-  // Called from before_agent_start — user prompt becomes Unit
+  /** False while the session has only done work that no message asked for. */
+  hasRequest(): boolean {
+    return this.units.some((unit) => !unit.isPlaceholder)
+  }
+
+  /**
+   * The host announces a message after the `turn_start` of the turn that answers
+   * it, so a turn that has produced nothing yet moves to the new unit.
+   */
   startUnit(id: string, prompt: string): UnitState {
+    const answering = this.takeUnusedTurn()
     this.closeOpenUnit()
+    const last = this.units.at(-1)
+    if (last?.isPlaceholder && last.turns.length === 0) {
+      this.units.pop()
+    }
     const unit: UnitState = {
       id,
       request: makeNode(`ur-${id}`, "user-request", "User request", "completed", prompt),
       plan: [],
-      turns: [],
+      turns: answering ? [answering] : [],
       answer: undefined,
     }
     this.units.push(unit)
     this.openUnit = unit
-    this.toolNodes.clear()
+    // A tool still running belongs to the previous unit and reports there.
+    for (const [callID, node] of this.toolNodes) {
+      if (node.state !== "running") this.toolNodes.delete(callID)
+    }
     return unit
   }
 
+  private takeUnusedTurn(): TurnState | undefined {
+    const turn = this.openUnit?.turns.at(-1)
+    return turn?.modelCall.state === "running" && isEmptyTurn(turn) ? this.openUnit?.turns.pop() : undefined
+  }
+
   /**
-   * A turn without a preceding `before_agent_start` continues the last request:
-   * the host resumed after a retry, a compaction, or queued or background work.
+   * A turn without a message of its own continues the last request: the host
+   * resumed after a tool call, a retry, a compaction or background work.
    */
   private ensureOpenUnit(): UnitState {
     if (this.openUnit) return this.openUnit
     const last = this.units.at(-1)
     if (!last) {
-      return this.startUnit(`unit-${this.sessionID}`, "(unknown request)")
+      const placeholder = this.startUnit(`unit-${this.sessionID}`, "(unknown request)")
+      placeholder.isPlaceholder = true
+      return placeholder
     }
     this.openUnit = last
     return last
@@ -242,6 +271,10 @@ export class PiFlowStore {
         node.content = result.slice(0, 500)
       }
     }
+  }
+
+  isToolRunning(toolCallId: string): boolean {
+    return this.toolNodes.get(toolCallId)?.state === "running"
   }
 
   // Update running state explicitly (tool_execution_start)

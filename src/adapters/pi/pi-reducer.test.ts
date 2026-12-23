@@ -202,6 +202,18 @@ describe("PiFlowStore", () => {
     assert.match(unit.steps[0]!.children[0]!.content, /is valid JSON/)
   })
 
+  it("reports a tool that outlives its request in the unit that started it", () => {
+    const s = store()
+    s.startUnit("u1", "x")
+    s.startTurn()
+    s.onToolCall("c1", "bash")
+    s.startUnit("u2", "y")
+    s.onToolResult("c1", "bash", "late", false)
+    const [first, second] = s.tree().units
+    assert.equal(first!.steps[0]!.children[0]!.children[0]!.state, "completed")
+    assert.equal(second!.steps.length, 0)
+  })
+
   it("gives turns of different units distinct node ids", () => {
     const s = store()
     for (const id of ["u1", "u2"]) {
