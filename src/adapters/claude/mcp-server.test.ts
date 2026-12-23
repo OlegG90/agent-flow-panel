@@ -97,4 +97,20 @@ describe("flow MCP server", () => {
     }
     assert.equal(result.content[0]!.text, "No flow data recorded for this session.")
   })
+
+  it("serves the session that made the call, not the newest one", async (t) => {
+    const box = sandbox(true)
+    t.after(box.cleanup)
+    const dir = join(box.home, ".claude", "projects", encodeProjectDir(CWD))
+    const newer = { type: "user", uuid: "x", message: { role: "user", content: "parallel work" } }
+    writeFileSync(join(dir, "s2.jsonl"), JSON.stringify(newer))
+    const { client, close } = await connect(box.home)
+    t.after(close)
+
+    const result = (await client.callTool({
+      name: "flow_tree",
+      _meta: { "claudecode/toolUseId": "tu1" },
+    })) as { content: Array<{ type: string; text: string }> }
+    assert.match(result.content[0]!.text, /list the files/)
+  })
 })

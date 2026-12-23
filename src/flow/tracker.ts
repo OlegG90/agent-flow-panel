@@ -54,6 +54,8 @@ export const MAX_DETAILED_SUBTASKS = 3
 export abstract class BaseSessionTracker<S extends FlowStoreLike> {
   private readonly stores = new Map<string, S>()
   private readonly childrenOf = new Map<string, ChildRef[]>()
+  /** Whether launches past the detailed ones fold into one summary; if not, they stay as single nodes. */
+  protected readonly foldsExtraLaunches: boolean = true
   /** Sessions on the current `compose` chain, so a graft never recurses into one. */
   private readonly composing = new Set<string>()
   private activeSessionID: string | undefined
@@ -106,7 +108,8 @@ export abstract class BaseSessionTracker<S extends FlowStoreLike> {
     this.listener = listener
   }
 
-  private ownTree(id: string): FlowTree {
+  /** A session's tree before its children are grafted; the caller may mutate it. */
+  protected ownTree(id: string): FlowTree {
     const store = this.stores.get(id)
     return store ? store.tree() : { sessionID: id, units: [] }
   }
@@ -141,7 +144,7 @@ export abstract class BaseSessionTracker<S extends FlowStoreLike> {
         }
       })
       const rest = refs.slice(MAX_DETAILED_SUBTASKS)
-      if (rest.length > 0) {
+      if (rest.length > 0 && this.foldsExtraLaunches) {
         for (const ref of rest) {
           detach(ref.node, ref.parent)
         }

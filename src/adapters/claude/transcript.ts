@@ -15,7 +15,11 @@ export interface TranscriptRecord {
   type?: string
   uuid?: string
   parentUuid?: string | null
-  isSidechain?: boolean
+  /** Text the harness wrote for the model, not the user. */
+  isMeta?: boolean
+  isCompactSummary?: boolean
+  /** Who a `user` record comes from. Absent in older transcripts. */
+  origin?: { kind?: string }
   requestId?: string
   timestamp?: string
   message?: {
@@ -25,6 +29,7 @@ export interface TranscriptRecord {
     usage?: Record<string, unknown>
   }
   toolUseResult?: unknown
+  attachment?: { type?: string; prompt?: unknown; origin?: { kind?: string } }
   subtype?: string
   content?: unknown
   error?: unknown
@@ -148,10 +153,9 @@ function tokensFrom(usage: Record<string, unknown>): StepNode["tokens"] {
 }
 
 /**
- * A sub-agent's own steps are NOT written to the transcript — verified by
- * running one: the file gains the launch and its result, nothing between.
- * What the result does carry is a summary of the run, so the launch node shows
- * that instead of an empty branch.
+ * A sub-agent's own steps live in a transcript of their own, which the launch
+ * node names through `childSessionID`. The result of a foreground run also
+ * carries a summary, which stays useful when that file is gone.
  */
 function applyAgentSummary(node: StepNode, result: unknown): void {
   if (result === null || typeof result !== "object") {
@@ -177,9 +181,8 @@ function applyAgentSummary(node: StepNode, result: unknown): void {
   const parts = [model, typeof tools === "number" ? `${tools} tool calls` : ""].filter(Boolean)
   if (parts.length > 0) {
     // Not Orchestration: that type means work the *harness* did around the
-    // model. This is sub-agent work shown as a summary because the platform
-    // records none of it — the same idea as collapsing more sub-agents than
-    // are expanded, so it carries the same type.
+    // model. This is sub-agent work reduced to its totals — the same idea as
+    // collapsing more sub-agents than are expanded, so it carries that type.
     node.children.push(
       makeNode(`sub-${node.id}`, "subtask-summary", parts.join(" · "), "completed"),
     )
@@ -211,7 +214,7 @@ function str(value: unknown): string {
  * the development machine found ~1900 of them and not one with a `hookError`,
  * a `stopReason`, or `preventedContinuation` set — roughly two dozen identical
  * dimmed nodes per session, which is the clutter the node type exists to
- * avoid. Also excluded: `attachment`, `last-prompt`, `ai-title`,
+ * avoid. Also excluded: `attachment` (except queued messages), `last-prompt`, `ai-title`,
  * `custom-title`, `mode`, `queue-operation`, `pr-link`, `atis-latch`,
  * `bridge-session` — UI and persistence bookkeeping, not agent work.
  */
@@ -290,8 +293,9 @@ interface Turn {
 
 interface Scope {
   unit: UnitOfWork
-  turns: Map<string, Turn>
   lastTurn: Turn | undefined
+  /** The request was read from a queued message, so a second copy may follow. */
+  queued?: boolean
 }
 
 export function parseTranscript(lines: readonly string[]): TranscriptRecord[] {
@@ -309,16 +313,65 @@ export function parseTranscript(lines: readonly string[]): TranscriptRecord[] {
   return records
 }
 
+/** The readable text of a message; images are only named, reminders dropped. */
+function messageText(content: unknown): string {
+  const blocks: ContentBlock[] = typeof content === "string" ? [{ type: "text", text: content }] : Array.isArray(content) ? content : []
+  return blocks
+    .map((block) => (block.type === "image" ? "[image]" : str(block.text)))
+    .join("\n")
+    .replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, "")
+    .trim()
+}
+
+function tagText(text: string, tag: string): string {
+  return text.match(new RegExp(`<${tag}>([\\s\\S]*?)</${tag}>`))?.[1]?.trim() ?? ""
+}
+
+/** A slash command is stored as tags; show it the way it was typed. */
+function promptText(text: string): string {
+  if (!/^<command-(message|name)>/.test(text)) {
+    return text
+  }
+  return [tagText(text, "command-name"), tagText(text, "command-args")].filter(Boolean).join(" ") || text
+}
+
 /**
- * A human prompt, as opposed to a tool result: Claude Code writes real prompts
- * with a plain-string content and tool results as a `tool_result` array.
+ * Openings of `user` records the harness writes itself. Only needed where
+ * `origin` is absent. A leading `command-name` is a built-in such as /clear,
+ * which the model never sees; a skill leads with `command-message`.
  */
-function isHumanPrompt(record: TranscriptRecord): boolean {
-  return (
-    record.type === "user" &&
-    typeof record.message?.content === "string" &&
-    record.toolUseResult === undefined
-  )
+const HARNESS_TEXT =
+  /^(<(task-notification|local-command-[a-z]+|command-name|bash-[a-z]+|ci-monitor-event|side-sessions-event)>|\[Request interrupted)/
+
+interface Message {
+  text: string
+  origin: string | undefined
+  /** Sent while the agent was working, and so stored only as an attachment. */
+  isQueued: boolean
+}
+
+/** The message a record delivers to the agent; `undefined` for tool results and everything else. */
+function messageOf(record: TranscriptRecord): Message | undefined {
+  const queued = record.type === "attachment" && record.attachment?.type === "queued_command" ? record.attachment : undefined
+  const content = queued ? queued.prompt : record.message?.content
+  if (!queued) {
+    const isResult =
+      record.toolUseResult !== undefined ||
+      (Array.isArray(content) && (content as ContentBlock[]).some((block) => block.type === "tool_result"))
+    if (record.type !== "user" || isResult) {
+      return undefined
+    }
+  }
+  const origin = (queued ?? record).origin?.kind
+  return { text: messageText(content), origin, isQueued: queued !== undefined }
+}
+
+function isHuman(record: TranscriptRecord, message: Message): boolean {
+  if (!message.text || record.isMeta || record.isCompactSummary) {
+    return false
+  }
+  // Queued messages have always named their origin when a human sent them.
+  return message.origin || message.isQueued ? message.origin === "human" : !HARNESS_TEXT.test(message.text)
 }
 
 export function reduceTranscript(lines: readonly string[], sessionID = ""): FlowTree {
@@ -326,20 +379,45 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
   const units: UnitOfWork[] = []
   const toolNodes = new Map<string, StepNode>()
 
-  let main: Scope | undefined
-  let previousAt: number | undefined
+  const agentNodes = new Map<string, StepNode>()
+  /** By request id, across units: a message queued mid-reply splits one request over two. */
+  const turns = new Map<string, Turn>()
 
-  const closeScope = (scope: Scope | undefined): void => {
-    if (!scope) {
-      return
-    }
-    const answer = makeAnswer(scope.unit.id, scope.lastTurn?.text ?? "")
+  let current: Scope | undefined
+  let previousAt: number | undefined
+  /** What set the agent to work when no human did, e.g. a scheduled task. */
+  let trigger = { id: "unit-0", text: "" }
+
+  const closeUnit = (): void => {
+    const answer = current && makeAnswer(current.unit.id, current.lastTurn?.text ?? "")
     if (answer) {
-      scope.unit.steps.push(answer)
+      current?.unit.steps.push(answer)
     }
   }
 
+  const openUnit = (id: string, request: string, queued = false): Scope => {
+    closeUnit()
+    const unit: UnitOfWork = {
+      id,
+      request: makeNode(`ur-${id}`, "user-request", "User request", "completed", request),
+      steps: [],
+      plan: [],
+    }
+    units.push(unit)
+    current = { unit, lastTurn: undefined, queued }
+    return current
+  }
+
+  const seen = new Set<string>()
   for (const record of records) {
+    // Claude Code sometimes writes a stretch of history twice.
+    if (record.uuid) {
+      if (seen.has(record.uuid)) {
+        continue
+      }
+      seen.add(record.uuid)
+    }
+
     const at = record.timestamp ? Date.parse(record.timestamp) : undefined
     const startedBefore = previousAt
     if (at !== undefined && (record.type === "user" || record.type === "assistant")) {
@@ -348,46 +426,59 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
 
     if (record.type === "system") {
       const node = systemNodeOf(record, at)
-      if (node && main) {
-        main.unit.steps.push(node)
+      if (node) {
+        current?.unit.steps.push(node)
       }
       continue
     }
 
-    if (isHumanPrompt(record)) {
-      closeScope(main)
+    const message = messageOf(record)
+    if (message) {
       const id = record.uuid ?? `unit-${units.length}`
-      const unit: UnitOfWork = {
-        id,
-        request: makeNode(
-          `ur-${id}`,
-          "user-request",
-          "User request",
-          "completed",
-          record.message?.content as string,
-        ),
-        steps: [],
-        plan: [],
+      const text = promptText(message.text)
+      if (message.text.startsWith("<task-notification>")) {
+        settleBackgroundAgent(message.text, at)
       }
-      units.push(unit)
-      main = { unit, turns: new Map(), lastTurn: undefined }
+      if (!isHuman(record, message)) {
+        trigger = { id, text }
+      } else if (!(current?.queued && !message.isQueued && current.unit.request.content === text)) {
+        // The exception: a queued message can be stored again once it is delivered.
+        openUnit(id, text, message.isQueued)
+      }
       continue
     }
 
-    applyToScope(main, record, at, startedBefore)
+    if (record.type === "assistant" && !current) {
+      // Work nobody asked for still has to be shown somewhere.
+      openUnit(trigger.id, trigger.text || "(unknown request)")
+    }
+    if (current) {
+      applyToScope(current, record, at, startedBefore)
+    }
   }
-  closeScope(main)
+  closeUnit()
 
   return { sessionID, units }
 
+  function settleBackgroundAgent(notice: string, at: number | undefined): void {
+    // A resumed agent reports under the call that resumed it, not its launch.
+    const node = agentNodes.get(tagText(notice, "task-id"))
+    if (!node) {
+      return
+    }
+    node.state = tagText(notice, "status") === "completed" ? "completed" : "failed"
+    node.endedAt = at
+    node.content = (tagText(notice, "result") || tagText(notice, "summary")).slice(0, MAX_RESULT_CHARS)
+  }
+
   function applyToScope(
-    scope: Scope | undefined,
+    scope: Scope,
     record: TranscriptRecord,
     at: number | undefined,
     startedBefore: number | undefined,
   ): void {
     const content = record.message?.content
-    if (!scope || !Array.isArray(content)) {
+    if (!Array.isArray(content)) {
       return
     }
 
@@ -400,15 +491,22 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
         if (!node) {
           continue
         }
+        const launch = node.subtask ? (record.toolUseResult as { agentId?: string; status?: string } | undefined) : undefined
+        if (typeof launch?.agentId === "string") {
+          node.childSessionID = launch.agentId
+          agentNodes.set(launch.agentId, node)
+        }
+        if (launch?.status === "async_launched") {
+          // Only the launch is over; a task notification reports the end of the run.
+          continue
+        }
         node.endedAt = at
-        const text = resultTextOf(record, block)
+        node.content = resultTextOf(record, block).slice(0, MAX_RESULT_CHARS)
         if (block.is_error) {
           node.state = "failed"
-          node.content = text.slice(0, MAX_RESULT_CHARS)
           continue
         }
         node.state = "completed"
-        node.content = text.slice(0, MAX_RESULT_CHARS)
         if (node.subtask) {
           applyAgentSummary(node, record.toolUseResult)
           continue
@@ -427,7 +525,7 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
     }
 
     const key = record.requestId ?? record.uuid ?? ""
-    let turn = scope.turns.get(key)
+    let turn = turns.get(key)
     if (!turn) {
       const call = makeNode(`mc-${key}`, "model-call", "Model call", "completed")
       const reply = makeNode(`mr-${key}`, "model-reply", "Model reply", "completed")
@@ -438,10 +536,10 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
       call.startedAt = startedBefore ?? at
       scope.unit.steps.push(call)
       turn = { call, reply, text: "" }
-      scope.turns.set(key, turn)
+      turns.set(key, turn)
+      scope.lastTurn = turn
     }
     turn.call.endedAt = at
-    scope.lastTurn = turn
 
     const usage = record.message?.usage
     if (usage) {

@@ -90,8 +90,8 @@ cp .claude/commands/flow.md .claude/commands/flow-tree.md ~/.claude/commands/
 claude mcp list          # → flow-panel: … - ✔ Connected
 ```
 
-Then `/flow` in any project. There is no reset command on Claude Code; ask for the
-`flow_panel` tool when you want the view to start from the current moment.
+Then `/flow` in any project. The view always covers the whole session, so there is
+no reset command on Claude Code.
 
 ---
 
@@ -200,8 +200,8 @@ Remove the config entry (`claude mcp remove flow-panel -s user`, or the `plugin`
 ## If something looks wrong
 
 **The panel opens but shows nothing.** It is showing the session for the directory the agent
-was started in. On Claude Code that is whichever transcript under
-`~/.claude/projects/<encoded-cwd>/` is newest.
+was started in. On Claude Code it is the session that called the tool;
+after `/clear`, run `/flow` again.
 
 **Nothing happens at all.** The most common cause is a config path that no longer exists —
 a bundle that moved, or a `dist/` layout that changed between versions. Check the path in
@@ -211,5 +211,5 @@ the config actually resolves to a file before looking anywhere else.
 not; repeat the command step for your agent. On Pi and omp there is no separate step, so
 missing commands there mean the extension is not loading at all.
 
-**Sub-agents show as one node on Claude Code.** That is expected — Claude Code does not
-record a sub-agent's own steps. OpenCode and Pi expand them.
+**A sub-agent does not expand on Claude Code.** Its steps are read from a transcript of its
+own; if Claude Code has cleaned that file up, only the brief and the report are left.

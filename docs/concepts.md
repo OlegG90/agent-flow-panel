@@ -15,7 +15,7 @@ The plugin observes agent work and renders it as a **live flowchart** in the bro
 | **ToolResult** | Output of `ToolCall` (nested under it) | `tool.state=completed` → `tool-result` | — |
 | **Answer** | Final message shown to the human | `session.idle`/`agent_end` + last `ModelReply.text` | `result` |
 | **Orchestration** | Harness work around the model. **oh-my-pi**: an empty turn (worktree, queue). **Claude Code**: a `system` record that changed the run — compaction, API error, model fallback, local command | `finishTurn` without content, or a `system` record of one of four subtypes | hiding it — or showing every harness record |
-| **Sub-agent summary** | Sub-agent work summarised rather than expanded — either >3 `Subtask` collapsed, or a run the platform never recorded | `BaseSessionTracker.compose` when `refs.length>3` (OpenCode, Pi); `applyAgentSummary` on Claude Code | filing it as `Orchestration` |
+| **Sub-agent summary** | Sub-agent work summarised rather than expanded — either >3 `Subtask` collapsed, or the totals a finished run reported | `BaseSessionTracker.compose` when `refs.length>3`; `applyAgentSummary` on Claude Code | filing it as `Orchestration` |
 
 | **planned** | A `Plan` item declared but not started, previewed at the tail of the unit | render only — no reducer emits it | — |
 
@@ -25,7 +25,7 @@ Every node has a `State`: `pending` (from Plan, dashed), `running` (pulse), `com
 
 - **Session** — conversation between human and agent, consisting of several `Unit of Work`.
 - **Unit of Work** — one `UserRequest` plus the full step tree that fulfills it.
-- **Subtask** — internal work of a sub-agent, nested as `Unit(s)` under the launch node on OpenCode and Pi. **Claude Code records none of it**: the launch node carries the brief, the report and a run summary instead.
+- **Subtask** — internal work of a sub-agent, nested as `Unit(s)` under the launch node. On Claude Code it is read from the sub-agent's own transcript.
 - **Plan** — agent-declared upcoming steps → `PlanItem{pending|in-progress|completed}`. From `todo.updated` in OpenCode (filters `cancelled`) and from `TodoWrite` calls in Claude Code; empty in Pi, which has no such primitive.
 - **Panel** — live flowchart of the session (`/` → HTML, `/data` → JSON, `/events` → SSE; all gated by `?t=<token>`).
 
@@ -34,7 +34,7 @@ Every node has a `State`: `pending` (from Plan, dashed), `running` (pulse), `com
 ```
 UserRequest
   └─ ModelCall ── ModelReply ─┬─ ToolCall ── ToolResult
-                              ├─ ToolCall{subtask} ── [grafted child Unit(s) | summary]   (not on Claude Code)
+                              ├─ ToolCall{subtask} ── [grafted child Unit(s) | summary]
                               └─ Orchestration (if turn was empty)
   └─ Answer
   └─ Plan chips (above steps)
