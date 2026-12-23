@@ -7,7 +7,7 @@ Plugin that visualizes agent work as a **live flowchart in the browser**: step t
 
 ## What it is
 
-Every step carries its duration, and OpenCode and Claude Code add token counts — hover a badge to see how to read it, since `input` counts only the tokens that were not served from cache. Each human request is a **Unit of Work** — a tree `UserRequest → ModelCall → ModelReply → ToolCall → ToolResult → Answer`. Sub-agents expand under their `ToolCall{subtask}` and >3 collapse into `Sub-agent summary`. Harness work — an empty `oh-my-pi` turn, a Claude Code compaction or API error — becomes `Orchestration` (dashed). The panel updates via SSE without reload.
+Every step carries its duration, and OpenCode and Claude Code add token counts — hover a badge to see how to read it, since `input` counts only the tokens that were not served from cache. Each human request is a **Unit of Work** — a tree `UserRequest → ModelCall → ModelReply → ToolCall → ToolResult → Answer`. Sub-agents expand under their `ToolCall{subtask}` and >3 collapse into `Sub-agent summary` (on Claude Code they stay as single nodes with their reports). Harness work — an empty `oh-my-pi` turn, a Claude Code compaction or API error — becomes `Orchestration` (dashed). The panel updates via SSE without reload.
 
 Details: [`docs/concepts.md`](docs/concepts.md) (step types, states), original glossary — [`CONTEXT.md`](CONTEXT.md).
 

@@ -1,4 +1,4 @@
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync, watch } from "node:fs"
+import { closeSync, existsSync, openSync, readdirSync, readFileSync, readSync, statSync, watch } from "node:fs"
 import { homedir } from "node:os"
 import { basename, dirname, join } from "node:path"
 import type { FlowTree } from "../../flow/types.ts"
@@ -73,20 +73,30 @@ export function findActiveTranscript(options: DiscoveryOptions = {}): Transcript
   return listTranscripts(options)[0]
 }
 
-/** Every transcript of every project: a session that changes directory moves with it. */
-function allTranscripts(options: DiscoveryOptions): TranscriptRef[] {
+function projectDirs(options: DiscoveryOptions): string[] {
   try {
     return readdirSync(projectsRoot(options), { withFileTypes: true })
       .filter((entry) => entry.isDirectory())
-      .flatMap((entry) => transcriptsIn(join(projectsRoot(options), entry.name)))
+      .map((entry) => join(projectsRoot(options), entry.name))
   } catch {
     return []
   }
 }
 
-export function findTranscript(sessionID: string, options: DiscoveryOptions = {}): TranscriptRef | undefined {
-  const isSession = (ref: TranscriptRef): boolean => ref.sessionID === sessionID
-  return listTranscripts(options).find(isSession) ?? allTranscripts(options).find(isSession)
+/** Looks in every project, because a session that changes directory takes its transcript along. */
+export function findTranscript(sessionID: string, options: DiscoveryOptions = {}): string | undefined {
+  return projectDirs(options)
+    .map((dir) => join(dir, `${sessionID}.jsonl`))
+    .flatMap((path) => {
+      const stats = statSync(path, { throwIfNoEntry: false })
+      return stats ? [{ path, modifiedAt: stats.mtimeMs }] : []
+    })
+    .sort((a, b) => b.modifiedAt - a.modifiedAt)[0]?.path
+}
+
+/** Sub-agents of a session write next to its transcript, in a directory named after it. */
+function subagentsDir(path: string): string {
+  return join(dirname(path), basename(path, ".jsonl"), "subagents")
 }
 
 const RECENT_MS = 10 * 60_000
@@ -109,17 +119,28 @@ function readTail(path: string): string {
   }
 }
 
-/** The transcript that recorded this tool call. The call is still running, so it is near the end. */
+/**
+ * The session transcript behind a tool call, made by the session or one of its
+ * sub-agents. The call is still running, so it is near the end of a recent file.
+ */
 export function findTranscriptByToolUse(
   toolUseID: string,
   options: DiscoveryOptions = {},
-): TranscriptRef | undefined {
+  likely?: string,
+): string | undefined {
   const since = Date.now() - RECENT_MS
-  const marker = `"id":"${toolUseID}"`
-  return allTranscripts(options)
-    .filter((ref) => ref.modifiedAt >= since)
+  const holdsCall = (path: string): boolean => readTail(path).includes(`"id":"${toolUseID}"`)
+  const isCaller = (path: string): boolean =>
+    holdsCall(path) ||
+    transcriptsIn(subagentsDir(path)).some((ref) => ref.modifiedAt >= since && holdsCall(ref.path))
+  if (likely && isCaller(likely)) {
+    return likely
+  }
+  return projectDirs(options)
+    .flatMap(transcriptsIn)
+    .filter((ref) => ref.modifiedAt >= since && ref.path !== likely)
     .sort((a, b) => b.modifiedAt - a.modifiedAt)
-    .find((ref) => readTail(ref.path).includes(marker))
+    .find((ref) => isCaller(ref.path))?.path
 }
 
 /** One transcript file, re-reduced when it changed since the last read. */
@@ -149,23 +170,23 @@ class TranscriptStore implements FlowStoreLike {
   }
 }
 
-/** Grafts sub-agents, whose transcripts sit in `<session-id>/subagents/` next to the session's own. */
+/** Grafts each sub-agent's own transcript under its launch. */
 class TranscriptTracker extends BaseSessionTracker<TranscriptStore> {
-  private readonly ref: TranscriptRef
+  // A launch node here carries the sub-agent's report, which folding would hide.
+  protected override readonly foldsExtraLaunches = false
+  readonly path: string
+  private readonly sessionID: string
 
-  constructor(ref: TranscriptRef) {
+  constructor(path: string) {
     super()
-    this.ref = ref
-    this.setActiveSession(ref.sessionID)
+    this.path = path
+    this.sessionID = basename(path, ".jsonl")
+    this.setActiveSession(this.sessionID)
   }
 
   protected createStore(id: string): TranscriptStore {
-    const { path, sessionID } = this.ref
-    const file =
-      id === sessionID
-        ? path
-        : join(dirname(path), basename(path, ".jsonl"), "subagents", `agent-${basename(id)}.jsonl`)
-    return new TranscriptStore(file, id)
+    const path = id === this.sessionID ? this.path : join(subagentsDir(this.path), `agent-${basename(id)}.jsonl`)
+    return new TranscriptStore(path, id)
   }
 
   protected override ownTree(id: string): FlowTree {
@@ -174,8 +195,8 @@ class TranscriptTracker extends BaseSessionTracker<TranscriptStore> {
 }
 
 /** A transcript with its sub-agents expanded, read once. */
-export function readTree(ref: TranscriptRef): FlowTree {
-  return new TranscriptTracker(ref).tree()
+export function readTree(path: string): FlowTree {
+  return new TranscriptTracker(path).tree()
 }
 
 export interface TranscriptSource {
@@ -200,21 +221,21 @@ const LOOKUP_DELAY_MS = 150
 export function createTranscriptSource(options: DiscoveryOptions = {}): TranscriptSource {
   let sessionID = options.sessionID
   let tracker: TranscriptTracker | undefined
-  let current: TranscriptRef | undefined
   let listener: (() => void) | undefined
   let watcher: ReturnType<typeof watch> | undefined
   let watched: string | undefined
 
-  const resolve = (): void => {
-    // A known session without a transcript yet shows an empty flow: falling
-    // back to the newest file would show somebody else's.
-    const ref = sessionID ? findTranscript(sessionID, options) : findActiveTranscript(options)
-    if (ref && ref.path !== current?.path) {
-      current = ref
-      tracker = new TranscriptTracker(ref)
+  const show = (path: string | undefined): void => {
+    if (path && path !== tracker?.path) {
+      tracker = new TranscriptTracker(path)
     }
-    watchDirectory(current ? dirname(current.path) : projectDir(options))
+    watchDirectory(tracker ? dirname(tracker.path) : projectDir(options))
   }
+
+  // A known session without a transcript yet shows an empty flow: falling back
+  // to the newest file would show somebody else's.
+  const resolve = (): void =>
+    show(sessionID ? findTranscript(sessionID, options) : findActiveTranscript(options)?.path)
 
   const watchDirectory = (dir: string): void => {
     if (watched === dir) {
@@ -229,7 +250,7 @@ export function createTranscriptSource(options: DiscoveryOptions = {}): Transcri
         if (sessionID && file && !file.startsWith(sessionID)) {
           return
         }
-        if (!sessionID || !current) {
+        if (!sessionID) {
           resolve()
         }
         listener?.()
@@ -245,7 +266,8 @@ export function createTranscriptSource(options: DiscoveryOptions = {}): Transcri
 
   return {
     tree(): FlowTree {
-      if (!tracker) {
+      // Not written yet, or moved along with a session that changed directory.
+      if (!tracker || !existsSync(tracker.path)) {
         resolve()
       }
       return tracker?.tree() ?? { sessionID: sessionID ?? "", units: [] }
@@ -254,10 +276,11 @@ export function createTranscriptSource(options: DiscoveryOptions = {}): Transcri
       // /clear starts a new session but keeps this server and its environment,
       // so the session id it was started with goes stale; the call does not.
       for (let attempt = 0; toolUseID && attempt < LOOKUP_ATTEMPTS; attempt++) {
-        const caller = findTranscriptByToolUse(toolUseID, options)
+        const caller = findTranscriptByToolUse(toolUseID, options, tracker?.path)
         if (caller) {
-          sessionID = caller.sessionID
-          break
+          sessionID = basename(caller, ".jsonl")
+          show(caller)
+          return
         }
         // The call may reach us before its line reaches the disk.
         await new Promise((done) => setTimeout(done, LOOKUP_DELAY_MS))

@@ -15,7 +15,6 @@ export interface TranscriptRecord {
   type?: string
   uuid?: string
   parentUuid?: string | null
-  isSidechain?: boolean
   /** Text the harness wrote for the model, not the user. */
   isMeta?: boolean
   isCompactSummary?: boolean
@@ -182,9 +181,8 @@ function applyAgentSummary(node: StepNode, result: unknown): void {
   const parts = [model, typeof tools === "number" ? `${tools} tool calls` : ""].filter(Boolean)
   if (parts.length > 0) {
     // Not Orchestration: that type means work the *harness* did around the
-    // model. This is sub-agent work shown as a summary because the platform
-    // records none of it — the same idea as collapsing more sub-agents than
-    // are expanded, so it carries the same type.
+    // model. This is sub-agent work reduced to its totals — the same idea as
+    // collapsing more sub-agents than are expanded, so it carries that type.
     node.children.push(
       makeNode(`sub-${node.id}`, "subtask-summary", parts.join(" · "), "completed"),
     )
@@ -216,7 +214,7 @@ function str(value: unknown): string {
  * the development machine found ~1900 of them and not one with a `hookError`,
  * a `stopReason`, or `preventedContinuation` set — roughly two dozen identical
  * dimmed nodes per session, which is the clutter the node type exists to
- * avoid. Also excluded: `attachment`, `last-prompt`, `ai-title`,
+ * avoid. Also excluded: `attachment` (except queued messages), `last-prompt`, `ai-title`,
  * `custom-title`, `mode`, `queue-operation`, `pr-link`, `atis-latch`,
  * `bridge-session` — UI and persistence bookkeeping, not agent work.
  */
@@ -295,7 +293,6 @@ interface Turn {
 
 interface Scope {
   unit: UnitOfWork
-  turns: Map<string, Turn>
   lastTurn: Turn | undefined
   /** The request was read from a queued message, so a second copy may follow. */
   queued?: boolean
@@ -331,8 +328,7 @@ function tagText(text: string, tag: string): string {
 }
 
 /** A slash command is stored as tags; show it the way it was typed. */
-function promptText(content: unknown): string {
-  const text = messageText(content)
+function promptText(text: string): string {
   if (!/^<command-(message|name)>/.test(text)) {
     return text
   }
@@ -347,42 +343,35 @@ function promptText(content: unknown): string {
 const HARNESS_TEXT =
   /^(<(task-notification|local-command-[a-z]+|command-name|bash-[a-z]+|ci-monitor-event|side-sessions-event)>|\[Request interrupted)/
 
-/** What the user asked in this record, or `undefined` when no human wrote it. */
-function humanPromptOf(record: TranscriptRecord): string | undefined {
-  if (record.type === "attachment") {
-    // A message sent while the agent was working is stored only as an attachment.
-    const queued = record.attachment
-    return queued?.type === "queued_command" && queued.origin?.kind === "human"
-      ? promptText(queued.prompt) || undefined
-      : undefined
-  }
-  if (!isMessageRecord(record) || record.isMeta || record.isCompactSummary) {
-    return undefined
-  }
-  const text = promptText(record.message?.content)
-  const isHuman = record.origin?.kind ? record.origin.kind === "human" : !HARNESS_TEXT.test(messageText(record.message?.content))
-  return isHuman && text ? text : undefined
+interface Message {
+  text: string
+  origin: string | undefined
+  /** Sent while the agent was working, and so stored only as an attachment. */
+  isQueued: boolean
 }
 
-/** A `user` record that is a message, not the result of a tool. */
-function isMessageRecord(record: TranscriptRecord): boolean {
-  const content = record.message?.content
-  return (
-    record.type === "user" &&
-    record.toolUseResult === undefined &&
-    !(Array.isArray(content) && (content as ContentBlock[]).some((block) => block.type === "tool_result"))
-  )
+/** The message a record delivers to the agent; `undefined` for tool results and everything else. */
+function messageOf(record: TranscriptRecord): Message | undefined {
+  const queued = record.type === "attachment" && record.attachment?.type === "queued_command" ? record.attachment : undefined
+  const content = queued ? queued.prompt : record.message?.content
+  if (!queued) {
+    const isResult =
+      record.toolUseResult !== undefined ||
+      (Array.isArray(content) && (content as ContentBlock[]).some((block) => block.type === "tool_result"))
+    if (record.type !== "user" || isResult) {
+      return undefined
+    }
+  }
+  const origin = (queued ?? record).origin?.kind
+  return { text: messageText(content), origin, isQueued: queued !== undefined }
 }
 
-/** The notice that a background task ended, delivered as a message or queued behind other work. */
-function noticeOf(record: TranscriptRecord): string {
-  const text =
-    record.type === "attachment" && record.attachment?.type === "queued_command"
-      ? messageText(record.attachment.prompt)
-      : isMessageRecord(record)
-        ? messageText(record.message?.content)
-        : ""
-  return text.startsWith("<task-notification>") ? text : ""
+function isHuman(record: TranscriptRecord, message: Message): boolean {
+  if (!message.text || record.isMeta || record.isCompactSummary) {
+    return false
+  }
+  // Queued messages have always named their origin when a human sent them.
+  return message.origin || message.isQueued ? message.origin === "human" : !HARNESS_TEXT.test(message.text)
 }
 
 export function reduceTranscript(lines: readonly string[], sessionID = ""): FlowTree {
@@ -390,13 +379,24 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
   const units: UnitOfWork[] = []
   const toolNodes = new Map<string, StepNode>()
 
-  let main: Scope | undefined
+  const agentNodes = new Map<string, StepNode>()
+  /** By request id, across units: a message queued mid-reply splits one request over two. */
+  const turns = new Map<string, Turn>()
+
+  let current: Scope | undefined
   let previousAt: number | undefined
   /** What set the agent to work when no human did, e.g. a scheduled task. */
-  let trigger: TranscriptRecord | undefined
+  let trigger = { id: "unit-0", text: "" }
 
-  const openUnit = (id: string, request: string): void => {
-    closeScope(main)
+  const closeUnit = (): void => {
+    const answer = current && makeAnswer(current.unit.id, current.lastTurn?.text ?? "")
+    if (answer) {
+      current?.unit.steps.push(answer)
+    }
+  }
+
+  const openUnit = (id: string, request: string, queued = false): Scope => {
+    closeUnit()
     const unit: UnitOfWork = {
       id,
       request: makeNode(`ur-${id}`, "user-request", "User request", "completed", request),
@@ -404,20 +404,20 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
       plan: [],
     }
     units.push(unit)
-    main = { unit, turns: new Map(), lastTurn: undefined }
+    current = { unit, lastTurn: undefined, queued }
+    return current
   }
 
-  const closeScope = (scope: Scope | undefined): void => {
-    if (!scope) {
-      return
-    }
-    const answer = makeAnswer(scope.unit.id, scope.lastTurn?.text ?? "")
-    if (answer) {
-      scope.unit.steps.push(answer)
-    }
-  }
-
+  const seen = new Set<string>()
   for (const record of records) {
+    // Claude Code sometimes writes a stretch of history twice.
+    if (record.uuid) {
+      if (seen.has(record.uuid)) {
+        continue
+      }
+      seen.add(record.uuid)
+    }
+
     const at = record.timestamp ? Date.parse(record.timestamp) : undefined
     const startedBefore = previousAt
     if (at !== undefined && (record.type === "user" || record.type === "assistant")) {
@@ -426,43 +426,44 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
 
     if (record.type === "system") {
       const node = systemNodeOf(record, at)
-      if (node && main) {
-        main.unit.steps.push(node)
+      if (node) {
+        current?.unit.steps.push(node)
       }
       continue
     }
 
-    const notice = noticeOf(record)
-    if (notice) {
-      settleBackgroundAgent(notice, at)
-    }
-
-    const prompt = humanPromptOf(record)
-    if (prompt !== undefined) {
-      // A queued message can be stored again as a record once it is delivered.
-      const isRepeat = main?.unit.request.content === prompt && (record.type === "attachment" || main.queued)
-      if (!isRepeat) {
-        openUnit(record.uuid ?? `unit-${units.length}`, prompt)
-        main!.queued = record.type === "attachment"
+    const message = messageOf(record)
+    if (message) {
+      const id = record.uuid ?? `unit-${units.length}`
+      const text = promptText(message.text)
+      if (message.text.startsWith("<task-notification>")) {
+        settleBackgroundAgent(message.text, at)
+      }
+      if (!isHuman(record, message)) {
+        trigger = { id, text }
+      } else if (!(current?.queued && !message.isQueued && current.unit.request.content === text)) {
+        // The exception: a queued message can be stored again once it is delivered.
+        openUnit(id, text, message.isQueued)
       }
       continue
     }
-    if (isMessageRecord(record)) {
-      trigger = record
-    } else if (record.type === "assistant" && !main) {
+
+    if (record.type === "assistant" && !current) {
       // Work nobody asked for still has to be shown somewhere.
-      openUnit(trigger?.uuid ?? "unit-0", promptText(trigger?.message?.content) || "(unknown request)")
+      openUnit(trigger.id, trigger.text || "(unknown request)")
     }
-
-    applyToScope(main, record, at, startedBefore)
+    if (current) {
+      applyToScope(current, record, at, startedBefore)
+    }
   }
-  closeScope(main)
+  closeUnit()
 
   return { sessionID, units }
 
   function settleBackgroundAgent(notice: string, at: number | undefined): void {
-    const node = toolNodes.get(tagText(notice, "tool-use-id"))
-    if (!node?.subtask) {
+    // A resumed agent reports under the call that resumed it, not its launch.
+    const node = agentNodes.get(tagText(notice, "task-id"))
+    if (!node) {
       return
     }
     node.state = tagText(notice, "status") === "completed" ? "completed" : "failed"
@@ -471,13 +472,13 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
   }
 
   function applyToScope(
-    scope: Scope | undefined,
+    scope: Scope,
     record: TranscriptRecord,
     at: number | undefined,
     startedBefore: number | undefined,
   ): void {
     const content = record.message?.content
-    if (!scope || !Array.isArray(content)) {
+    if (!Array.isArray(content)) {
       return
     }
 
@@ -493,20 +494,19 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
         const launch = node.subtask ? (record.toolUseResult as { agentId?: string; status?: string } | undefined) : undefined
         if (typeof launch?.agentId === "string") {
           node.childSessionID = launch.agentId
+          agentNodes.set(launch.agentId, node)
         }
         if (launch?.status === "async_launched") {
           // Only the launch is over; a task notification reports the end of the run.
           continue
         }
         node.endedAt = at
-        const text = resultTextOf(record, block)
+        node.content = resultTextOf(record, block).slice(0, MAX_RESULT_CHARS)
         if (block.is_error) {
           node.state = "failed"
-          node.content = text.slice(0, MAX_RESULT_CHARS)
           continue
         }
         node.state = "completed"
-        node.content = text.slice(0, MAX_RESULT_CHARS)
         if (node.subtask) {
           applyAgentSummary(node, record.toolUseResult)
           continue
@@ -525,7 +525,7 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
     }
 
     const key = record.requestId ?? record.uuid ?? ""
-    let turn = scope.turns.get(key)
+    let turn = turns.get(key)
     if (!turn) {
       const call = makeNode(`mc-${key}`, "model-call", "Model call", "completed")
       const reply = makeNode(`mr-${key}`, "model-reply", "Model reply", "completed")
@@ -536,10 +536,10 @@ export function reduceTranscript(lines: readonly string[], sessionID = ""): Flow
       call.startedAt = startedBefore ?? at
       scope.unit.steps.push(call)
       turn = { call, reply, text: "" }
-      scope.turns.set(key, turn)
+      turns.set(key, turn)
+      scope.lastTurn = turn
     }
     turn.call.endedAt = at
-    scope.lastTurn = turn
 
     const usage = record.message?.usage
     if (usage) {

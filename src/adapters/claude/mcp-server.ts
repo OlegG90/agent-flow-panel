@@ -42,7 +42,9 @@ export function createFlowMcpServer(options: DiscoveryOptions = {}): {
 
   const server = new McpServer({ name: "flow-panel", version: VERSION })
 
-  const open = async (call: ToolCall): Promise<string> => {
+  // A transcript is always read whole, so there is no view to keep or reset:
+  // both open tools do the same, and exist for parity with the other adapters.
+  const open = async (call: ToolCall): Promise<ReturnType<typeof textResult>> => {
     await source.refresh(toolUseIDOf(call))
     await panel.start()
     const url = panel.url()
@@ -51,7 +53,7 @@ export function createFlowMcpServer(options: DiscoveryOptions = {}): {
     } catch {
       // A headless box still gets a working URL back.
     }
-    return url
+    return textResult(`Opened ${url}`)
   }
 
   server.registerTool(
@@ -59,19 +61,19 @@ export function createFlowMcpServer(options: DiscoveryOptions = {}): {
     {
       title: "Flow Panel (Claude Code)",
       description:
-        "Open the Agent Flow panel for the current Claude Code session, keeping the current view. Shows Claude Code only — other agents have their own panel.",
+        "Open the Agent Flow panel for the current Claude Code session. Shows Claude Code only — other agents have their own panel.",
     },
-    async (call) => textResult(`Opened ${await open(call)}`),
+    open,
   )
 
   server.registerTool(
     "flow_panel",
     {
-      title: "Flow Panel (Claude Code, reset)",
+      title: "Flow Panel (Claude Code)",
       description:
-        "Open the Agent Flow panel for the current Claude Code session, re-reading its transcript. Shows Claude Code only — other agents have their own panel.",
+        "Same as flow_open: open the Agent Flow panel for the current Claude Code session. Shows Claude Code only — other agents have their own panel.",
     },
-    async (call) => textResult(`Opened ${await open(call)}`),
+    open,
   )
 
   server.registerTool(

@@ -91,7 +91,7 @@ function readFileLines(path: string): string[] {
 function buildTree(lines: string[], file: string, agent: AgentKind): { tree: FlowTree; source: string } {
   const sessionID = basename(file).replace(/\.jsonl$/i, "")
   if (agent === "claude") {
-    return { tree: readTree({ path: resolve(file), sessionID, modifiedAt: 0 }), source: "Claude Code (static)" }
+    return { tree: readTree(resolve(file)), source: "Claude Code (static)" }
   }
   return { tree: reducePiSession(lines, sessionID), source: "Pi (static)" }
 }

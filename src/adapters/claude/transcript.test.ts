@@ -446,6 +446,31 @@ describe("reduceTranscript requests", () => {
     assert.deepEqual(requests(lines), ["go", "also this"])
   })
 
+  it("keeps a request split by a queued message in the turn that began it", () => {
+    const lines = [
+      user("u1", "go", human),
+      assistant("a1", "req-1", T(1), [{ type: "text", text: "one " }]),
+      queued("q1", "also this"),
+      assistant("a2", "req-1", T(2), [{ type: "text", text: "two" }]),
+      reply("a3", "both done"),
+    ]
+    const [first, second] = reduceTranscript(lines).units
+    assert.equal(first!.steps[0]!.children[0]!.content, "one two")
+    assert.deepEqual(
+      second!.steps.map((step) => step.type),
+      ["model-call", "answer"],
+    )
+  })
+
+  it("keeps a queued message that repeats the prompt before it", () => {
+    assert.equal(requests([user("u1", "continue", human), queued("q1", "continue")]).length, 2)
+  })
+
+  it("reads a stretch of history written twice only once", () => {
+    const lines = [user("u1", "go", human), reply("a1", "ok")]
+    assert.deepEqual(reduceTranscript([...lines, ...lines]), reduceTranscript(lines))
+  })
+
   it("keeps two identical prompts apart", () => {
     const lines = [user("u1", "continue", human), reply("a1", "ok"), user("u2", "continue", human)]
     assert.equal(requests(lines).length, 2)
@@ -500,5 +525,13 @@ describe("reduceTranscript background sub-agents", () => {
     const node = nodeOf([...launch, queued])
     assert.equal(node.state, "failed")
     assert.equal(node.content, "Agent ended")
+  })
+
+  it("takes the latest report of an agent that was resumed", () => {
+    const again = notice("completed", "\n<result>Second look.</result>").replace("tu-agent", "tu-resume")
+    const lines = [...launch, prompt("n1", notice("failed"), T(60)), prompt("n2", again, T(90))]
+    const node = nodeOf(lines)
+    assert.equal(node.state, "completed")
+    assert.equal(node.content, "Second look.")
   })
 })
